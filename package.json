@@ -1,0 +1,19 @@
+{
+  "name": "agent-conversation",
+  "version": "0.1.0",
+  "private": true,
+  "type": "module",
+  "description": "Local chat app: talk to one agent per project, or put agents in a group and let them debate.",
+  "engines": {
+    "node": ">=24"
+  },
+  "scripts": {
+    "start": "node server/index.ts",
+    "dev": "node --watch server/index.ts",
+    "typecheck": "tsc --noEmit"
+  },
+  "devDependencies": {
+    "@types/node": "^24.0.0",
+    "typescript": "^5.8.0"
+  }
+}
