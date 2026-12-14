@@ -5,6 +5,15 @@
     <meta name="viewport" content="width=device-width, initial-scale=1" />
     <title>Agent Conversation</title>
     <link rel="icon" href="data:," />
+    <script>
+      // Before first paint, so the page never flashes the other theme.
+      (function () {
+        var choice = localStorage.getItem("theme") || "auto";
+        var dark = choice === "auto" ? matchMedia("(prefers-color-scheme: dark)").matches : choice === "dark";
+        document.documentElement.dataset.theme = dark ? "dark" : "light";
+      })();
+    </script>
+    <link rel="stylesheet" href="/fonts/fonts.css" />
     <link rel="stylesheet" href="/style.css" />
   </head>
   <body>

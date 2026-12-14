@@ -1,12 +1,16 @@
-export type AgentKind = "project" | "role" | "overview";
+/** "overview" is the one built-in agent that looks across every project; every other agent is a role the admin manages. */
+export type AgentKind = "role" | "overview";
 
 /**
- * What an agent may do with project files. "edit" adds changing files, and only on turns
- * where the admin addresses the agent directly. No level runs commands.
+ * One thing an agent may do in a project.
+ *
+ * read: open files. search: find files and text. progress: receive the project's git state
+ * and recent Claude Code session log each turn. edit: change and create files, and only on
+ * turns where the admin addresses the agent directly. Nothing here runs commands.
  */
-export type Access = "none" | "read" | "edit";
+export type Perm = "read" | "search" | "progress" | "edit";
 
-export const ACCESS_LEVELS: readonly Access[] = ["none", "read", "edit"];
+export const PERMS: readonly Perm[] = ["read", "search", "progress", "edit"];
 
 export interface Agent {
   id: string;
@@ -16,38 +20,62 @@ export interface Agent {
   handle: string;
   tagline: string;
   color: string;
-  /** Role agents: who they are. Project agents: extra notes from the admin. */
+  /** Who the agent is and how it argues. */
   persona?: string;
   /** Claude Code model id or alias. Empty means the app-wide default model. */
   model?: string;
   hidden?: boolean;
-  /** A project agent's access is to its own project; a role agent's is to the projects that have an agent in the same room. */
-  access?: Access;
-  /** Project agents only. */
-  projectPath?: string;
-  sessionDir?: string;
-  lastActivity?: number;
-  /** Every recent session was started by a script, not by a person. */
-  automated?: boolean;
-  missing?: boolean;
+  /** What the agent may do in any project it is added to, before that project's exceptions. */
+  perms: Perm[];
 }
 
+/** The admin's changes to the overview agent, which is not stored as a role. */
 export interface AgentOverride {
   name?: string;
   persona?: string;
   model?: string;
+}
+
+/** How one agent's permissions differ in one project from its defaults. */
+export interface PermException {
+  add: Perm[];
+  remove: Perm[];
+}
+
+export interface ProjectSettings {
+  name?: string;
   hidden?: boolean;
-  access?: Access;
+  /** What agents should know about the project that its log and code don't say. */
+  note?: string;
+  /** Keyed by agent id. */
+  exceptions?: Record<string, PermException>;
+}
+
+/** A folder Claude Code has been used in. It is a place agents work in, not an agent itself. */
+export interface Project {
+  id: string;
+  name: string;
+  projectPath: string;
+  lastActivity: number;
+  /** Every recent session was started by a script, not by a person. */
+  automated: boolean;
+  missing: boolean;
+  hidden: boolean;
+  note: string;
+  exceptions: Record<string, PermException>;
 }
 
 export interface Room {
+  /** A project's room has the project's id; a direct chat is "dm_" + agent id; a group is "g_" + random. */
   id: string;
-  kind: "dm" | "group";
+  kind: "dm" | "group" | "project";
   name: string;
   memberIds: string[];
-  /** Turns each member takes per admin message in a group. */
+  /** Turns each member takes per admin message when the whole room discusses. */
   rounds: number;
   createdAt: number;
+  /** Projects whose files the members can reach: the one project of a project room, or the ones a group was given. */
+  projectIds?: string[];
 }
 
 export interface Message {
@@ -80,9 +108,12 @@ export interface TurnSpec {
 }
 
 export interface Config {
+  /** Shape of the stored data. 2 = projects are rooms, permissions are per capability. */
+  version?: number;
   userName: string;
   /** Model for agents that have none of their own. Empty means whatever Claude Code defaults to. */
   defaultModel?: string;
   roles: Agent[];
   overrides: Record<string, AgentOverride>;
+  projects: Record<string, ProjectSettings>;
 }

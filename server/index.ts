@@ -2,12 +2,12 @@
 import fs from "node:fs";
 import http from "node:http";
 import path from "node:path";
-import { getConfig, listAgents } from "./agents.ts";
+import { cleanPerms, getConfig, getProject, listAgents, listProjects, REPORTER_ID } from "./agents.ts";
 import { findClaude } from "./claude.ts";
 import { MODELS } from "./models.ts";
 import { bus, concludeRoom, continueRoom, isRunning, liveTurns, MAX_ROUNDS, postUserMessage, stopRoom } from "./runs.ts";
 import { addRoom, clearMessages, deleteRoom, getRoom, initStore, listMessages, listRooms, ROOT, saveConfig, saveRooms } from "./store.ts";
-import { ACCESS_LEVELS, type Access, type Agent, type Room } from "./types.ts";
+import { PERMS, type Agent, type Perm, type Room } from "./types.ts";
 import { clip, colorFor, newId } from "./util.ts";
 
 const PORT = Number(process.env.PORT) || 4317;
@@ -18,6 +18,8 @@ const MIME: Record<string, string> = {
   ".js": "text/javascript; charset=utf-8",
   ".css": "text/css; charset=utf-8",
   ".svg": "image/svg+xml",
+  ".woff2": "font/woff2",
+  ".txt": "text/plain; charset=utf-8",
 };
 
 class HttpError extends Error {
@@ -42,8 +44,9 @@ function modelName(value: unknown): string {
   return model;
 }
 
-function accessOf(value: unknown): Access {
-  return ACCESS_LEVELS.find((level) => level === value) ?? fail(400, "Mức quyền không hợp lệ.");
+function permsOf(value: unknown): Perm[] {
+  if (!Array.isArray(value) || value.some((perm) => !PERMS.includes(perm))) fail(400, "Danh sách quyền không hợp lệ.");
+  return cleanPerms(value);
 }
 
 function roundsOf(value: unknown, fallback: number): number {
@@ -74,21 +77,34 @@ function roomView(room: Room) {
   const last = listMessages(room.id).at(-1);
   // One plain line for the sidebar: no markdown marks, no line breaks.
   const preview = (last?.text || last?.error || "").replace(/[*_`#>|]/g, "").replace(/\s+/g, " ");
-  return { ...room, running: isRunning(room.id), lastAt: last?.at ?? room.createdAt, lastText: clip(preview, 80) };
+  // A project's room carries the project's current name.
+  const name = room.kind === "project" ? (getProject(room.id)?.name ?? room.name) : room.name;
+  return { ...room, name, running: isRunning(room.id), lastAt: last?.at ?? room.createdAt, lastText: clip(preview, 80) };
 }
 
 function state(rescan: boolean) {
-  const agents = listAgents(rescan);
+  const projects = listProjects(rescan);
   const config = getConfig();
-  return { userName: config.userName, defaultModel: config.defaultModel ?? "", models: MODELS, agents, rooms: listRooms().map(roomView), live: liveTurns(), maxRounds: MAX_ROUNDS };
+  return {
+    userName: config.userName,
+    defaultModel: config.defaultModel ?? "",
+    models: MODELS,
+    agents: listAgents(),
+    projects,
+    rooms: listRooms().map(roomView),
+    live: liveTurns(),
+    maxRounds: MAX_ROUNDS,
+  };
 }
 
-function memberIds(value: unknown): string[] {
-  const known = new Set(listAgents().map((agent) => agent.id));
+function idsOf(value: unknown, known: Set<string>, max: number, tooMany: string): string[] {
   const ids = Array.isArray(value) ? [...new Set(value.filter((id): id is string => typeof id === "string" && known.has(id)))] : [];
-  if (ids.length > 12) fail(400, "Tối đa 12 agent trong một group.");
+  if (ids.length > max) fail(400, tooMany);
   return ids;
 }
+
+const memberIds = (value: unknown): string[] => idsOf(value, new Set(listAgents().map((agent) => agent.id)), 12, "Tối đa 12 agent trong một phòng.");
+const projectIds = (value: unknown): string[] => idsOf(value, new Set(listProjects().map((project) => project.id)), 6, "Tối đa 6 project trong một group.");
 
 function requireRoom(id: string): Room {
   return getRoom(id) ?? fail(404, "Không tìm thấy phòng.");
@@ -124,6 +140,51 @@ async function api(req: http.IncomingMessage, res: http.ServerResponse, url: URL
     return roomView(room);
   }
 
+  if (head === "project-room" && method === "POST") {
+    const body = await readBody(req);
+    const project = listProjects().find((each) => each.id === body.projectId) ?? fail(404, "Không tìm thấy project.");
+    let room = getRoom(project.id);
+    if (!room) {
+      // The progress reporter is there from the start; the admin adds whoever else they want.
+      const reporter = listAgents().find((agent) => agent.id === REPORTER_ID && !agent.hidden);
+      room = { id: project.id, kind: "project", name: project.name, memberIds: reporter ? [reporter.id] : [], rounds: 1, createdAt: Date.now(), projectIds: [project.id] };
+      addRoom(room);
+      changed();
+    }
+    return roomView(room);
+  }
+
+  if (head === "projects" && id && method === "PATCH") {
+    const body = await readBody(req);
+    const project = listProjects().find((each) => each.id === id) ?? fail(404, "Không tìm thấy project.");
+    const settings = (getConfig().projects[project.id] ??= {});
+    if (body.name !== undefined) {
+      const name = text(body.name, 60);
+      if (name) settings.name = name;
+      else delete settings.name;
+    }
+    if (body.note !== undefined) settings.note = text(body.note, 6000);
+    if (body.hidden !== undefined) settings.hidden = Boolean(body.hidden);
+    if (body.exception !== undefined) {
+      // The admin says what the agent may do in this project; what is stored is how that differs from the agent's defaults.
+      const input = (body.exception ?? {}) as Record<string, unknown>;
+      const agent = listAgents().find((each) => each.id === input.agentId && each.kind === "role") ?? fail(404, "Không tìm thấy agent.");
+      const exceptions = (settings.exceptions ??= {});
+      if (input.perms === null || input.perms === undefined) {
+        delete exceptions[agent.id];
+      } else {
+        const wanted = permsOf(input.perms);
+        const add = wanted.filter((perm) => !agent.perms.includes(perm));
+        const remove = agent.perms.filter((perm) => !wanted.includes(perm));
+        if (add.length || remove.length) exceptions[agent.id] = { add, remove };
+        else delete exceptions[agent.id];
+      }
+    }
+    saveConfig();
+    changed();
+    return { ok: true };
+  }
+
   if (head === "rooms" && !id && method === "POST") {
     const body = await readBody(req);
     const members = memberIds(body.memberIds);
@@ -135,6 +196,7 @@ async function api(req: http.IncomingMessage, res: http.ServerResponse, url: URL
       memberIds: members,
       rounds: roundsOf(body.rounds, 2),
       createdAt: Date.now(),
+      projectIds: projectIds(body.projectIds),
     };
     addRoom(room);
     changed();
@@ -153,6 +215,10 @@ async function api(req: http.IncomingMessage, res: http.ServerResponse, url: URL
           room.memberIds = members;
         }
         if (body.rounds !== undefined) room.rounds = roundsOf(body.rounds, room.rounds);
+        if (body.projectIds !== undefined) room.projectIds = projectIds(body.projectIds);
+      } else if (room.kind === "project" && body.memberIds !== undefined) {
+        // A project's room may be left empty; messages then wait for an agent to be added.
+        room.memberIds = memberIds(body.memberIds);
       }
       saveRooms();
       changed();
@@ -203,7 +269,8 @@ async function api(req: http.IncomingMessage, res: http.ServerResponse, url: URL
       tagline: text(body.tagline, 80),
       persona: text(body.persona, 6000),
       model: modelName(body.model),
-      access: body.access === undefined ? "read" : accessOf(body.access),
+      // New agents can look and nothing more, until the admin turns more on.
+      perms: body.perms === undefined ? ["read", "search"] : permsOf(body.perms),
       color: colorFor(roleId),
     };
     getConfig().roles.push(role);
@@ -216,7 +283,7 @@ async function api(req: http.IncomingMessage, res: http.ServerResponse, url: URL
     const body = await readBody(req);
     const config = getConfig();
     const agent = listAgents().find((each) => each.id === id) ?? fail(404, "Không tìm thấy agent.");
-    // Roles are stored whole; project and overview agents are discovered, so only the admin's changes are stored.
+    // Roles are stored whole; the overview agent is built in, so only the admin's changes to it are stored.
     const target: Partial<Agent> = agent.kind === "role" ? config.roles.find((role) => role.id === id)! : (config.overrides[id] ??= {});
     if (body.name !== undefined) {
       const name = text(body.name, 40);
@@ -226,8 +293,10 @@ async function api(req: http.IncomingMessage, res: http.ServerResponse, url: URL
     if (body.tagline !== undefined && agent.kind === "role") target.tagline = text(body.tagline, 80);
     if (body.persona !== undefined) target.persona = text(body.persona, 6000);
     if (body.model !== undefined) target.model = modelName(body.model);
-    if (body.hidden !== undefined) target.hidden = Boolean(body.hidden);
-    if (body.access !== undefined && agent.kind !== "overview") target.access = accessOf(body.access);
+    if (agent.kind === "role") {
+      if (body.hidden !== undefined) target.hidden = Boolean(body.hidden);
+      if (body.perms !== undefined) target.perms = permsOf(body.perms);
+    }
     saveConfig();
     changed();
     return { ok: true };
@@ -235,10 +304,13 @@ async function api(req: http.IncomingMessage, res: http.ServerResponse, url: URL
 
   if (head === "agents" && id && method === "DELETE") {
     const config = getConfig();
-    if (!config.roles.some((role) => role.id === id)) fail(400, "Chỉ xoá được agent vai trò. Agent project thì ẩn đi.");
+    if (!config.roles.some((role) => role.id === id)) fail(400, "Không xoá được agent này.");
     config.roles = config.roles.filter((role) => role.id !== id);
+    for (const settings of Object.values(config.projects)) delete settings.exceptions?.[id];
     saveConfig();
     if (getRoom(`dm_${id}`)) deleteRoom(`dm_${id}`);
+    for (const room of listRooms()) room.memberIds = room.memberIds.filter((memberId) => memberId !== id);
+    saveRooms();
     changed();
     return { ok: true };
   }
@@ -294,6 +366,8 @@ const server = http.createServer((req, res) => {
 });
 
 initStore();
+// Reads the stored data, and converts it first when it is from before projects became rooms.
+getConfig();
 server.on("error", (error: NodeJS.ErrnoException) => {
   if (error.code !== "EADDRINUSE") throw error;
   console.error(`Cổng ${PORT} đang được dùng. Có thể app đã chạy sẵn: mở http://${HOST}:${PORT}. Muốn chạy thêm bản nữa thì đặt biến PORT khác.`);
@@ -306,7 +380,6 @@ server.listen(PORT, HOST, () => {
   } catch (error) {
     console.warn(`\n! ${(error as Error).message}\n`);
   }
-  const agents = listAgents();
   console.log(`Agent Conversation: http://${HOST}:${PORT}`);
-  console.log(`  ${agents.filter((agent) => agent.kind === "project").length} project, ${agents.filter((agent) => agent.kind === "role").length} vai trò${claude ? `, claude: ${claude}` : ""}`);
+  console.log(`  ${listProjects().filter((project) => !project.hidden).length} project, ${listAgents().length} agent${claude ? `, claude: ${claude}` : ""}`);
 });

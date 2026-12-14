@@ -350,11 +350,11 @@ export async function projectSnapshot(project: ProjectInfo): Promise<string> {
 }
 
 /** A short status line-up of every project, for the agent that answers across all of them. */
-export async function overviewSnapshot(projects: ProjectInfo[], handles: Map<string, string>): Promise<string> {
+export async function overviewSnapshot(projects: Array<ProjectInfo & { name: string }>): Promise<string> {
   const shown = projects.slice(0, 14);
   const blocks = await Promise.all(
     shown.map(async (project) => {
-      const lines = [`### ${project.name} (@${handles.get(project.id) ?? "?"})`, `Path: ${project.projectPath}`];
+      const lines = [`### ${project.name}`, `Path: ${project.projectPath}`];
       lines.push(`Last Claude Code activity: ${relTime(project.lastActivity)} (${localStamp(project.lastActivity)})`);
       if (!project.missing) lines.push(...renderGit(await gitInfo(project.projectPath), 3, 6));
       const session = pickSessions(project, 1)[0];

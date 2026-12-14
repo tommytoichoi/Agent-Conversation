@@ -1,0 +1,428 @@
+<!doctype html>
+<html lang="vi">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Agent Conversation: 3 hướng giao diện</title>
+<link rel="preconnect" href="https://fonts.googleapis.com">
+<link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+<link href="https://fonts.googleapis.com/css2?family=Be+Vietnam+Pro:wght@400;500;600;700&family=Hanken+Grotesk:wght@400;500;600&family=IBM+Plex+Mono:wght@400;500&family=Inter:wght@400;500;600&family=Inter+Tight:wght@600&family=JetBrains+Mono:wght@400;500&display=swap" rel="stylesheet">
+<style>
+/* Same screens, same content, three visual directions. Only the tokens and a few shapes change. */
+* { box-sizing: border-box; }
+html, body { height: 100%; margin: 0; }
+button { font: inherit; color: inherit; cursor: pointer; }
+
+/* ---------- chooser bar (not part of the design) ---------- */
+.chooser { height: 76px; padding: 10px 16px; background: #111; color: #eee; font: 13px/1.4 system-ui, sans-serif; display: grid; grid-template-columns: auto auto auto 1fr; gap: 6px 24px; align-items: center; }
+.chooser .group { display: flex; align-items: center; gap: 6px; }
+.chooser .label { color: #999; margin-right: 4px; }
+.chooser button { border: 1px solid #444; background: #1c1c1c; border-radius: 6px; padding: 5px 10px; }
+.chooser button[aria-pressed="true"] { background: #eee; color: #111; border-color: #eee; }
+.chooser .about { grid-column: 1 / -1; color: #bbb; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+
+/* ---------- tokens ---------- */
+body[data-dir="a"] {
+  --bg: #08090a; --surface: #16171c; --surface2: #1e1f25; --line: rgba(255,255,255,.07); --line-strong: rgba(255,255,255,.14);
+  --ink: #f7f8f8; --ink2: #9ca3af; --ink3: #6b7280; --accent: #5e6ad2; --on-accent: #fff; --on: #8b93e6; --warn: #d9a441;
+  --r-s: 6px; --r-m: 10px; --r-l: 12px; --shadow: 0 1px 2px rgba(0,0,0,.3);
+  --font: "Inter", system-ui, sans-serif; --display: "Inter Tight", "Inter", sans-serif; --mono: "JetBrains Mono", ui-monospace, monospace;
+  --fs: 14px; --pad: 16px; --gap: 12px; --display-weight: 600; --tracking: -0.02em;
+}
+body[data-dir="b"] {
+  --bg: #f5f4f0; --surface: #ebe9e4; --surface2: #e4e1dc; --line: #c9c6c0; --line-strong: #191919;
+  --ink: #191919; --ink2: #5c5c5c; --ink3: #8a8a8a; --accent: #e96a26; --on-accent: #191919; --on: #e96a26; --warn: #e96a26;
+  --r-s: 2px; --r-m: 2px; --r-l: 3px; --shadow: none;
+  --font: "Hanken Grotesk", "Helvetica Neue", sans-serif; --display: "Hanken Grotesk", "Helvetica Neue", sans-serif; --mono: "IBM Plex Mono", ui-monospace, monospace;
+  --fs: 14px; --pad: 16px; --gap: 12px; --display-weight: 500; --tracking: 0;
+}
+body[data-dir="c"] {
+  --bg: #fbefe3; --surface: #ffffff; --surface2: #fff6cc; --line: #ead9c6; --line-strong: #241c15;
+  --ink: #241c15; --ink2: #6d655d; --ink3: #9a9189; --accent: #ffe01b; --on-accent: #241c15; --on: #241c15; --warn: #ff4d74;
+  --r-s: 10px; --r-m: 16px; --r-l: 22px; --shadow: 0 4px 12px rgba(36,28,21,.08);
+  --font: "Be Vietnam Pro", system-ui, sans-serif; --display: "Be Vietnam Pro", system-ui, sans-serif; --mono: "JetBrains Mono", ui-monospace, monospace;
+  --fs: 15px; --pad: 20px; --gap: 14px; --display-weight: 700; --tracking: -0.01em;
+}
+
+/* ---------- shell ---------- */
+.app { height: calc(100% - 76px); display: grid; grid-template-columns: 268px 1fr; background: var(--bg); color: var(--ink); font: var(--fs)/1.55 var(--font); }
+.side { border-right: 1px solid var(--line); display: flex; flex-direction: column; min-height: 0; }
+.brand { padding: var(--pad); font: var(--display-weight) 17px/1.2 var(--display); letter-spacing: var(--tracking); }
+.side-scroll { flex: 1; overflow: auto; padding: 0 8px; }
+.side-label { padding: 14px 8px 6px; font-size: 11px; color: var(--ink3); text-transform: uppercase; letter-spacing: .08em; font-family: var(--mono); }
+.row { width: 100%; display: flex; align-items: center; gap: 10px; padding: 7px 8px; border: 1px solid transparent; border-radius: var(--r-s); background: none; text-align: left; }
+.row:hover { background: var(--surface); }
+.row.active { background: var(--surface); border-color: var(--line); }
+.row .t { flex: 1; min-width: 0; }
+.row .n { font-weight: 500; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.row .s { font-size: 12px; color: var(--ink3); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.stack { display: flex; gap: 3px; }
+body[data-dir="c"] .stack { gap: 0; }
+body[data-dir="c"] .stack .av { margin-left: -6px; box-shadow: 0 0 0 2px #fff7ee; }
+.side-foot { border-top: 1px solid var(--line); padding: 8px; }
+.side-foot .row { color: var(--ink2); }
+
+.av { flex: none; width: 30px; height: 30px; display: grid; place-items: center; border-radius: var(--r-s); font: 500 11px/1 var(--mono); color: var(--c); background: color-mix(in srgb, var(--c) 18%, transparent); }
+.av.sm { width: 20px; height: 20px; font-size: 9px; }
+.av.lg { width: 44px; height: 44px; font-size: 14px; }
+.chip { display: inline-flex; align-items: center; gap: 6px; border: 1px solid var(--line); border-radius: var(--r-s); padding: 1px 7px; font: 11px/1.7 var(--mono); color: var(--ink2); white-space: nowrap; }
+.chip.warn { color: var(--warn); border-color: color-mix(in srgb, var(--warn) 50%, transparent); }
+.btn { border: 1px solid var(--line-strong); border-radius: var(--r-s); background: none; padding: 5px 12px; font-weight: 500; }
+.btn.primary { background: var(--accent); border-color: var(--accent); color: var(--on-accent); }
+.main { min-width: 0; min-height: 0; display: flex; flex-direction: column; }
+.view { flex: 1; min-height: 0; display: none; }
+body[data-view="chat"] .view.chat, body[data-view="agents"] .view.agents { display: flex; }
+
+/* ---------- project room ---------- */
+.view.chat { flex-direction: column; }
+.head { display: flex; align-items: center; gap: 12px; padding: 12px var(--pad); border-bottom: 1px solid var(--line); }
+.head h2 { margin: 0; font: var(--display-weight) 18px/1.2 var(--display); letter-spacing: var(--tracking); }
+.head .sub { color: var(--ink3); font: 12px/1.4 var(--mono); }
+.head .sp { flex: 1; }
+.members { display: flex; align-items: center; gap: 8px; padding: 10px var(--pad); border-bottom: 1px solid var(--line); flex-wrap: wrap; }
+.member { display: flex; align-items: center; gap: 8px; border: 1px solid var(--line); border-radius: var(--r-m); padding: 4px 10px 4px 4px; background: var(--surface); }
+.member .n { font-weight: 500; }
+.member .m { font: 11px/1 var(--mono); color: var(--ink3); }
+.msgs { flex: 1; overflow: auto; padding: var(--pad); display: flex; flex-direction: column; gap: 18px; }
+.msg { display: grid; grid-template-columns: 30px 1fr; gap: 12px; max-width: 820px; }
+.msg-meta { display: flex; align-items: baseline; gap: 8px; margin-bottom: 2px; }
+.who { font-weight: 600; }
+.time { color: var(--ink3); font: 11px/1 var(--mono); }
+.bubble p { margin: 0 0 6px; }
+.bubble ul { margin: 4px 0 6px; padding-left: 18px; }
+.bubble code { font: 12.5px/1 var(--mono); background: var(--surface2); border-radius: 4px; padding: 2px 5px; }
+.edited { margin-top: 6px; display: inline-flex; gap: 8px; align-items: center; font: 12px/1.6 var(--mono); color: var(--warn); border-left: 2px solid var(--warn); padding-left: 8px; }
+.live { color: var(--ink3); font: 12px/1 var(--mono); display: flex; align-items: center; gap: 8px; }
+.dot { width: 7px; height: 7px; border-radius: 50%; background: var(--on); animation: pulse 1.2s ease-in-out infinite; }
+@keyframes pulse { 50% { opacity: .25; } }
+@media (prefers-reduced-motion: reduce) { .dot { animation: none; } }
+.composer { margin: 0 var(--pad) var(--pad); display: flex; gap: 8px; border: 1px solid var(--line-strong); border-radius: var(--r-l); padding: 8px 8px 8px 14px; background: var(--surface); align-items: center; }
+.composer span { flex: 1; color: var(--ink3); }
+
+/* ---------- agents page ---------- */
+.view.agents { display: none; }
+.alist { width: 320px; flex: none; border-right: 1px solid var(--line); overflow: auto; padding: 12px 8px; }
+.alist .top { display: flex; align-items: center; padding: 4px 8px 12px; }
+.alist h2, .detail h2 { margin: 0; font: var(--display-weight) 18px/1.2 var(--display); letter-spacing: var(--tracking); flex: 1; }
+.aitem { width: 100%; display: flex; gap: 10px; align-items: center; padding: 8px; border: 1px solid transparent; border-radius: var(--r-m); background: none; text-align: left; }
+.aitem:hover { background: var(--surface); }
+.aitem[aria-pressed="true"] { background: var(--surface); border-color: var(--line-strong); }
+.aitem .t { flex: 1; min-width: 0; }
+.aitem .n { font-weight: 500; }
+.aitem .s { font-size: 12px; color: var(--ink3); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.detail { flex: 1; min-width: 0; overflow: auto; padding: 24px 32px 40px; }
+.detail .inner { max-width: 760px; }
+.dhead { display: flex; gap: 14px; align-items: center; margin-bottom: 22px; }
+.dhead .tag { color: var(--ink2); }
+.sec { margin-top: 26px; }
+.sec h3 { margin: 0 0 4px; font: 500 11px/1.4 var(--mono); text-transform: uppercase; letter-spacing: .08em; color: var(--ink3); }
+.sec .note { margin: 0 0 10px; color: var(--ink2); font-size: 13px; }
+.tiles { display: grid; grid-template-columns: repeat(auto-fill, minmax(220px, 1fr)); gap: var(--gap); }
+.tile { text-align: left; border: 1px solid var(--line); border-radius: var(--r-m); background: var(--surface); padding: 12px 14px; display: grid; grid-template-columns: 1fr auto; gap: 4px 12px; align-items: start; min-height: 84px; transition: border-color .12s ease-out, background .12s ease-out; }
+.tile .tt { font-weight: 600; }
+.tile .td { grid-column: 1; color: var(--ink2); font-size: 12.5px; line-height: 1.45; }
+.tile .ind { grid-row: 1 / span 2; grid-column: 2; }
+.tile:focus-visible, .seg button:focus-visible, .aitem:focus-visible, .btn:focus-visible { outline: 2px solid var(--on); outline-offset: 2px; }
+.seg { display: inline-flex; flex-wrap: wrap; border: 1px solid var(--line-strong); border-radius: var(--r-m); overflow: hidden; }
+.seg button { border: 0; border-right: 1px solid var(--line); background: none; padding: 8px 14px; text-align: left; }
+.seg button:last-child { border-right: 0; }
+.seg button b { display: block; font-weight: 600; }
+.seg button small { color: var(--ink3); font: 11px/1.4 var(--mono); }
+.exc { border: 1px solid var(--line); border-radius: var(--r-m); overflow: hidden; }
+.exc .line { display: flex; align-items: center; gap: 10px; padding: 9px 12px; border-bottom: 1px solid var(--line); }
+.exc .line:last-child { border-bottom: 0; }
+.exc .p { font-weight: 500; width: 130px; }
+.exc .sp { flex: 1; }
+.persona { border: 1px solid var(--line); border-radius: var(--r-m); padding: 12px 14px; background: var(--surface); color: var(--ink2); }
+.saved { margin-top: 22px; color: var(--ink3); font: 12px/1 var(--mono); }
+
+/* ---------- A: dark builder tool ---------- */
+body[data-dir="a"] .msg.me .bubble { background: var(--surface); border: 1px solid var(--line); border-radius: var(--r-m); padding: 8px 12px; display: inline-block; }
+body[data-dir="a"] .tile .ind { width: 18px; height: 18px; border: 1px solid var(--line-strong); border-radius: 5px; display: grid; place-items: center; font-size: 12px; color: transparent; }
+body[data-dir="a"] .tile[aria-pressed="true"] { border-color: color-mix(in srgb, var(--accent) 70%, transparent); background: color-mix(in srgb, var(--accent) 9%, var(--surface)); }
+body[data-dir="a"] .tile[aria-pressed="true"] .ind { background: var(--accent); border-color: var(--accent); color: #fff; }
+body[data-dir="a"] .seg button[aria-pressed="true"] { background: color-mix(in srgb, var(--accent) 22%, transparent); box-shadow: inset 0 0 0 1px var(--accent); }
+body[data-dir="a"] .tile .lbl { display: none; }
+
+/* ---------- B: control panel ---------- */
+body[data-dir="b"] .av { background: none; color: var(--ink); border: 1px solid var(--ink); }
+body[data-dir="b"] .brand, body[data-dir="b"] .head h2, body[data-dir="b"] .alist h2, body[data-dir="b"] .detail h2 { text-transform: uppercase; letter-spacing: .06em; font-size: 14px; }
+body[data-dir="b"] .row.active, body[data-dir="b"] .aitem[aria-pressed="true"] { background: var(--surface2); border-color: var(--ink); }
+body[data-dir="b"] .msgs { gap: 0; padding: 0; }
+body[data-dir="b"] .msg { display: block; max-width: none; border-bottom: 1px solid var(--line); padding: 12px var(--pad); }
+body[data-dir="b"] .msg > .av { display: none; }
+body[data-dir="b"] .msg-main { display: grid; grid-template-columns: 200px minmax(0, 700px); gap: 16px; }
+body[data-dir="b"] .live { padding: 12px var(--pad); }
+body[data-dir="b"] .msg-meta { flex-direction: column; gap: 2px; }
+body[data-dir="b"] .who { font: 500 12px/1.5 var(--mono); text-transform: uppercase; letter-spacing: .04em; }
+body[data-dir="b"] .msg.me { background: var(--surface); }
+body[data-dir="b"] .member { background: none; border-color: var(--ink); }
+body[data-dir="b"] .composer { background: #fff; }
+body[data-dir="b"] .tile { background: none; border-color: var(--ink); min-height: 92px; }
+body[data-dir="b"] .tile .ind { width: 46px; height: 24px; border: 1px solid var(--ink); position: relative; background: var(--surface2); }
+body[data-dir="b"] .tile .ind::after { content: ""; position: absolute; top: 2px; left: 2px; width: 18px; height: 18px; background: var(--ink); transition: left .1s linear; }
+body[data-dir="b"] .tile[aria-pressed="true"] .ind::after { left: 24px; background: var(--accent); }
+body[data-dir="b"] .tile .lbl { grid-column: 1 / -1; font: 500 11px/1 var(--mono); letter-spacing: .08em; color: var(--ink3); margin-top: 4px; }
+body[data-dir="b"] .tile[aria-pressed="true"] .lbl { color: var(--ink); }
+body[data-dir="b"] .tile .ind span { display: none; }
+body[data-dir="b"] .seg { border-color: var(--ink); }
+body[data-dir="b"] .seg button { border-right-color: var(--ink); }
+body[data-dir="b"] .seg button[aria-pressed="true"] { background: var(--ink); color: var(--bg); }
+body[data-dir="b"] .seg button[aria-pressed="true"] small { color: #c9c6c0; }
+body[data-dir="b"] .btn.primary { background: var(--ink); border-color: var(--ink); color: var(--bg); }
+body[data-dir="b"] .dot { border-radius: 0; background: var(--accent); }
+
+/* ---------- C: warm chat room ---------- */
+body[data-dir="c"] .av { border-radius: 50%; background: var(--c); color: #fff; font-family: var(--font); font-weight: 600; }
+body[data-dir="c"] .side { background: #fff7ee; }
+body[data-dir="c"] .row.active { background: var(--accent); border-color: var(--ink); border-width: 2px; }
+body[data-dir="c"] .row.active .s { color: var(--ink2); }
+body[data-dir="c"] .side-label, body[data-dir="c"] .sec h3 { font-family: var(--font); font-weight: 600; letter-spacing: .04em; }
+body[data-dir="c"] .btn { border-width: 2px; border-radius: 999px; padding: 5px 16px; font-weight: 600; }
+body[data-dir="c"] .chip { border-radius: 999px; font-family: var(--font); }
+body[data-dir="c"] .member { border-radius: 999px; box-shadow: var(--shadow); border-color: transparent; }
+body[data-dir="c"] .bubble { background: var(--surface); border-radius: 4px var(--r-m) var(--r-m) var(--r-m); padding: 10px 14px; box-shadow: var(--shadow); display: inline-block; }
+body[data-dir="c"] .msg.me { align-self: flex-end; grid-template-columns: 1fr; }
+body[data-dir="c"] .msg.me > .av { display: none; }
+body[data-dir="c"] .msg.me .msg-meta { justify-content: flex-end; }
+body[data-dir="c"] .msg.me .bubble { background: var(--accent); border-radius: var(--r-m) 4px var(--r-m) var(--r-m); float: right; }
+body[data-dir="c"] .composer { border-width: 2px; border-radius: 999px; box-shadow: var(--shadow); }
+body[data-dir="c"] .aitem[aria-pressed="true"] { background: var(--surface); border: 2px solid var(--ink); box-shadow: var(--shadow); }
+body[data-dir="c"] .tile { border-width: 2px; box-shadow: var(--shadow); min-height: 96px; }
+body[data-dir="c"] .tile .ind { width: 30px; height: 30px; border-radius: 50%; border: 2px solid var(--line); display: grid; place-items: center; color: transparent; font-weight: 700; }
+body[data-dir="c"] .tile[aria-pressed="true"] { background: var(--surface2); border-color: var(--ink); }
+body[data-dir="c"] .tile[aria-pressed="true"] .ind { background: var(--ink); border-color: var(--ink); color: var(--accent); }
+body[data-dir="c"] .tile .lbl { display: none; }
+body[data-dir="c"] .seg { border-width: 2px; border-radius: 999px; }
+body[data-dir="c"] .seg button { padding: 8px 18px; }
+body[data-dir="c"] .seg button[aria-pressed="true"] { background: var(--accent); }
+body[data-dir="c"] .seg button[aria-pressed="true"] small { color: var(--ink2); }
+body[data-dir="c"] .exc, body[data-dir="c"] .persona { background: var(--surface); box-shadow: var(--shadow); border-color: transparent; }
+
+/* ---------- D: warm room (C) with control-panel parts (B), light and dark ---------- */
+body[data-dir="d"] {
+  --bg: #fbf3e8; --side: #f5eadb; --surface: #ffffff; --surface2: #fff1b8; --line: #e8dac8; --line-strong: #241c15;
+  --ink: #241c15; --ink2: #675f57; --ink3: #8a8076; --accent: #ffdd1f; --on-accent: #241c15; --on: #e96a26; --warn: #b9440e;
+  --r-s: 8px; --r-m: 14px; --r-l: 20px; --shadow: 0 3px 10px rgba(36,28,21,.07);
+  --font: "Be Vietnam Pro", system-ui, sans-serif; --display: "Be Vietnam Pro", system-ui, sans-serif; --mono: "IBM Plex Mono", ui-monospace, monospace;
+  --fs: 15px; --pad: 20px; --gap: 14px; --display-weight: 700; --tracking: -0.01em;
+}
+body[data-dir="d"][data-mode="dark"] {
+  --bg: #1b1713; --side: #15110e; --surface: #27211b; --surface2: #3d3413; --line: #3b332a; --line-strong: #efe6da;
+  --ink: #f4ece1; --ink2: #bbb0a3; --ink3: #8f8579; --accent: #ffd83a; --on-accent: #241c15; --on: #f28b4e; --warn: #f5a06c;
+  --shadow: 0 3px 10px rgba(0,0,0,.35);
+}
+body[data-dir="d"] .side { background: var(--side); }
+body[data-dir="d"] .av { border-radius: 50%; background: var(--c); color: #fff; font-family: var(--font); font-weight: 600; }
+body[data-dir="d"] .stack { gap: 0; }
+body[data-dir="d"] .stack .av { margin-left: -6px; box-shadow: 0 0 0 2px var(--side); }
+body[data-dir="d"] .row.active { background: var(--accent); color: var(--on-accent); border: 2px solid var(--line-strong); }
+body[data-dir="d"] .row.active .s { color: var(--on-accent); opacity: .72; }
+body[data-dir="d"] .row.active .stack .av { box-shadow: 0 0 0 2px var(--accent); }
+body[data-dir="d"] .btn { border-width: 2px; border-radius: 999px; padding: 5px 16px; font-weight: 600; }
+body[data-dir="d"] .btn.primary { border-color: var(--line-strong); }
+body[data-dir="d"] .member { border-radius: 999px; box-shadow: var(--shadow); border-color: transparent; }
+body[data-dir="d"] .bubble { background: var(--surface); border-radius: 4px var(--r-m) var(--r-m) var(--r-m); padding: 10px 14px; box-shadow: var(--shadow); display: inline-block; }
+body[data-dir="d"] .msg.me { align-self: flex-end; grid-template-columns: 1fr; }
+body[data-dir="d"] .msg.me > .av { display: none; }
+body[data-dir="d"] .msg.me .msg-meta { justify-content: flex-end; }
+body[data-dir="d"] .msg.me .bubble { background: var(--accent); color: var(--on-accent); border-radius: var(--r-m) 4px var(--r-m) var(--r-m); float: right; }
+body[data-dir="d"] .composer { border-width: 2px; border-radius: 999px; box-shadow: var(--shadow); }
+body[data-dir="d"] .aitem[aria-pressed="true"] { background: var(--surface); border: 2px solid var(--line-strong); box-shadow: var(--shadow); }
+/* Controls speak the control-panel language: a real switch, a plain ON/OFF word, orange only when on. */
+body[data-dir="d"] .tile { border-width: 2px; min-height: 104px; box-shadow: var(--shadow); }
+body[data-dir="d"] .tile[aria-pressed="true"] { border-color: var(--line-strong); }
+body[data-dir="d"] .tile .ind { width: 46px; height: 26px; border: 2px solid var(--line-strong); border-radius: 7px; position: relative; background: var(--bg); }
+body[data-dir="d"] .tile .ind span { display: none; }
+body[data-dir="d"] .tile .ind::after { content: ""; position: absolute; top: 3px; left: 3px; width: 16px; height: 16px; border-radius: 3px; background: var(--ink3); transition: left .12s ease-out, background .12s ease-out; }
+body[data-dir="d"] .tile[aria-pressed="true"] .ind::after { left: 23px; background: var(--on); }
+body[data-dir="d"] .tile .lbl { grid-column: 1 / -1; align-self: end; font: 500 11px/1 var(--mono); letter-spacing: .08em; color: var(--ink3); margin-top: 6px; }
+body[data-dir="d"] .tile[aria-pressed="true"] .lbl { color: var(--ink); }
+body[data-dir="d"] .seg { border-width: 2px; }
+body[data-dir="d"] .seg button[aria-pressed="true"] { background: var(--accent); color: var(--on-accent); }
+body[data-dir="d"] .seg button[aria-pressed="true"] small { color: var(--on-accent); opacity: .72; }
+body[data-dir="d"] .exc, body[data-dir="d"] .persona { background: var(--surface); box-shadow: var(--shadow); border-color: transparent; }
+body[data-dir="d"] .bubble code { background: color-mix(in srgb, var(--ink) 8%, transparent); }
+@media (prefers-reduced-motion: reduce) { body[data-dir="d"] .tile .ind::after { transition: none; } }
+</style>
+</head>
+<body data-dir="a" data-view="agents">
+
+<div class="chooser">
+  <div class="group" id="dirs"><span class="label">Hướng</span>
+    <button data-dir="a" aria-pressed="true">A · Công cụ tối</button>
+    <button data-dir="b" aria-pressed="false">B · Bảng điều khiển</button>
+    <button data-dir="c" aria-pressed="false">C · Phòng chat ấm</button>
+    <button data-dir="d" aria-pressed="false">D · Kết hợp B + C</button>
+  </div>
+  <div class="group" id="views"><span class="label">Màn hình</span>
+    <button data-view="agents" aria-pressed="true">Trang Agents</button>
+    <button data-view="chat" aria-pressed="false">Phòng project</button>
+  </div>
+  <div class="group" id="modes"><span class="label">Chế độ (chỉ cho D)</span>
+    <button data-mode="light" aria-pressed="true">Sáng</button>
+    <button data-mode="dark" aria-pressed="false">Tối</button>
+  </div>
+  <div class="about" id="about"></div>
+</div>
+
+<div class="app">
+  <aside class="side">
+    <div class="brand">Agent Conversation</div>
+    <div class="side-scroll">
+      <button class="row"><span class="av" style="--c:#0ea5e9">TQ</span><span class="t"><div class="n">Tổng Quản</div><div class="s">Nắm tiến độ tất cả project</div></span></button>
+      <div class="side-label">Project</div>
+      <button class="row active"><span class="av" style="--c:#e0683c">SA</span><span class="t"><div class="n">shop-api</div><div class="s">Hoạt động 2 phút trước</div></span>
+        <span class="stack"><span class="av sm" style="--c:#14a37f">TĐ</span><span class="av sm" style="--c:#7c6ce0">PB</span><span class="av sm" style="--c:#c99a1e">SR</span></span></button>
+      <button class="row"><span class="av" style="--c:#3b82f6">MA</span><span class="t"><div class="n">mobile-app</div><div class="s">Hoạt động 7 giờ trước</div></span>
+        <span class="stack"><span class="av sm" style="--c:#14a37f">TĐ</span></span></button>
+      <button class="row"><span class="av" style="--c:#b0518f">DP</span><span class="t"><div class="n">data-pipeline</div><div class="s">Hoạt động 5 ngày trước</div></span>
+        <span class="stack"><span class="av sm" style="--c:#14a37f">TĐ</span><span class="av sm" style="--c:#d0506c">KT</span></span></button>
+      <div class="side-label">Group</div>
+      <button class="row"><span class="av" style="--c:#8a8f98">ĐN</span><span class="t"><div class="n">Đổi API đăng nhập</div><div class="s">4 agent · 2 project</div></span></button>
+    </div>
+    <div class="side-foot">
+      <button class="row"><span class="t"><div class="n">Agents</div><div class="s">6 agent · quyền và model</div></span></button>
+    </div>
+  </aside>
+
+  <main class="main">
+    <!-- Project room -->
+    <section class="view chat">
+      <div class="head">
+        <span class="av" style="--c:#e0683c">SA</span>
+        <div><h2>shop-api</h2><div class="sub">c:\code\shop-api</div></div>
+        <span class="chip">main</span><span class="chip">3 file sửa dở</span>
+        <span class="sp"></span>
+        <button class="btn">Dừng</button>
+      </div>
+      <div class="members">
+        <span class="member"><span class="av sm" style="--c:#14a37f">TĐ</span><span class="n">Tiến Độ</span><span class="m">Haiku</span></span>
+        <span class="member"><span class="av sm" style="--c:#7c6ce0">PB</span><span class="n">Phản Biện</span><span class="m">Sonnet</span></span>
+        <span class="member"><span class="av sm" style="--c:#c99a1e">SR</span><span class="n">Soi Rủi Ro</span><span class="m">Opus</span></span>
+        <span class="member"><span class="av sm" style="--c:#8b5cf6">TD</span><span class="n">Thực Dụng</span><span class="m">Sonnet</span><span class="chip warn">sửa file</span></span>
+        <button class="btn">+ Thêm agent</button>
+      </div>
+      <div class="msgs">
+        <div class="msg me"><span class="av" style="--c:#8a8f98">B</span><div class="msg-main"><div class="msg-meta"><span class="who">Bạn</span><span class="time">09:12</span></div><div class="bubble"><p>Tiến độ tới đâu rồi?</p></div></div></div>
+        <div class="msg"><span class="av" style="--c:#14a37f">TĐ</span><div class="msg-main"><div class="msg-meta"><span class="who">Tiến Độ</span><span class="time">09:12 · 14 giây · Haiku 5.5</span></div><div class="bubble"><p>Nhánh <code>main</code>, 3 file đang sửa dở, chưa commit.</p><ul><li>Xong: API tạo đơn hàng, đã có test.</li><li>Dang dở: đăng nhập bằng mã OTP, mới viết phần gửi mã.</li><li>Chưa đụng: trang quản trị.</li></ul></div></div></div>
+        <div class="msg me"><span class="av" style="--c:#8a8f98">B</span><div class="msg-main"><div class="msg-meta"><span class="who">Bạn</span><span class="time">09:14</span></div><div class="bubble"><p>@soi-rui-ro xem giúp phần đăng nhập</p></div></div></div>
+        <div class="msg"><span class="av" style="--c:#c99a1e">SR</span><div class="msg-main"><div class="msg-meta"><span class="who">Soi Rủi Ro</span><span class="time">09:15 · 31 giây · Opus 5.5</span></div><div class="bubble"><p>Hai chỗ đáng lo trong <code>src/auth.js</code>:</p><ul><li>Dòng 12 không kiểm tra <code>user</code> rỗng, gửi sai email là server lỗi 500.</li><li>Mã OTP không có giới hạn số lần thử.</li></ul></div></div></div>
+        <div class="msg"><span class="av" style="--c:#8b5cf6">TD</span><div class="msg-main"><div class="msg-meta"><span class="who">Thực Dụng</span><span class="time">09:18 · 22 giây · Sonnet 5.5</span></div><div class="bubble"><p>Đã thêm kiểm tra rỗng ở dòng 12. Chưa chạy test được.</p><div class="edited">Đã sửa: src/auth.js</div></div></div></div>
+        <div class="live"><span class="dot"></span>Phản Biện đang đọc auth.js</div>
+      </div>
+      <div class="composer"><span>Nhắn tin, gõ @ để gọi một agent…</span><button class="btn primary">Gửi</button></div>
+    </section>
+
+    <!-- Agents page -->
+    <section class="view agents">
+      <div class="alist">
+        <div class="top"><h2>Agents</h2><button class="btn">+ Agent mới</button></div>
+        <div id="alist"></div>
+      </div>
+      <div class="detail"><div class="inner">
+        <div class="dhead"><span class="av lg" id="d-av"></span><div><h2 id="d-name"></h2><div class="tag" id="d-tag"></div></div></div>
+
+        <div class="sec">
+          <h3>Quyền</h3>
+          <p class="note">Bấm vào ô để bật hoặc tắt. Áp dụng ở mọi project, trừ các ngoại lệ bên dưới.</p>
+          <div class="tiles" id="tiles"></div>
+        </div>
+
+        <div class="sec">
+          <h3>Model</h3>
+          <div class="seg" id="seg"></div>
+        </div>
+
+        <div class="sec">
+          <h3>Ngoại lệ theo project</h3>
+          <div class="exc">
+            <div class="line"><span class="p">shop-api</span><span class="chip warn">thêm: Sửa file</span><span class="sp"></span><button class="btn">Bỏ</button></div>
+            <div class="line"><span class="p">data-pipeline</span><span class="chip">bớt: Tìm trong code</span><span class="sp"></span><button class="btn">Bỏ</button></div>
+            <div class="line"><span class="sp"></span><button class="btn">+ Thêm ngoại lệ</button></div>
+          </div>
+        </div>
+
+        <div class="sec">
+          <h3>Vai trò</h3>
+          <div class="persona" id="d-persona"></div>
+        </div>
+        <div class="saved">Thay đổi được lưu ngay.</div>
+      </div></div>
+    </section>
+  </main>
+</div>
+
+<script>
+const ABOUT = {
+  a: "A · Công cụ tối, kiểu Linear và Raycast: nền tối ấm, viền mảnh, một màu nhấn, nhãn chữ mono. Gọn và dày thông tin, hợp ngồi lâu.",
+  b: "B · Bảng điều khiển, kiểu Dieter Rams và Braun: nền giấy xám, góc vuông, không bóng đổ, quyền là công tắc, màu cam chỉ có ở thứ đang bật.",
+  d: "D · Kết hợp: khung và phần chat ấm như C (nền kem, bong bóng, avatar tròn), còn điều khiển lấy từ B (công tắc BẬT/TẮT, nhãn chữ mono, cam chỉ ở thứ đang bật).",
+  c: "C · Phòng chat ấm, kiểu Mailchimp và Slack đời đầu: nền kem, vàng làm điểm nhấn, nút bo tròn viền đậm, bong bóng chat. Vui và dễ gần.",
+};
+const PERMS = [
+  ["read", "Đọc file", "Mở và đọc nội dung file trong project."],
+  ["search", "Tìm trong code", "Tìm theo tên file và theo nội dung."],
+  ["progress", "Xem tiến độ", "Nhận trạng thái git và log các phiên Claude Code gần đây."],
+  ["edit", "Sửa file", "Chỉ khi bạn nhắn riêng hoặc @gọi tên."],
+  ["create", "Tạo file mới", "Chỉ khi bạn nhắn riêng hoặc @gọi tên."],
+];
+const MODELS = [["", "Mặc định", "Sonnet 5.5"], ["haiku", "Haiku 5.5", "rẻ nhất"], ["sonnet", "Sonnet 5.5", "cân bằng"], ["opus", "Opus 5.5", "soi code"], ["fable", "Fable 5.2", "đắt nhất"]];
+const AGENTS = [
+  { id: "td", av: "TĐ", c: "#14a37f", name: "Tiến Độ", tag: "Báo cáo tiến độ từng project", model: "haiku", perms: ["read", "search", "progress"], persona: "Bạn trả lời câu hỏi về tiến độ của project dựa trên trạng thái git và log các phiên làm việc gần đây." },
+  { id: "pb", av: "PB", c: "#7c6ce0", name: "Phản Biện", tag: "Tìm lỗ hổng trong mọi đề xuất", model: "", perms: ["read", "search"], persona: "Vai của bạn là phản biện. Với mỗi đề xuất, bạn tìm giả định chưa được kiểm chứng và tình huống khiến nó thất bại." },
+  { id: "sr", av: "SR", c: "#c99a1e", name: "Soi Rủi Ro", tag: "Bảo mật, dữ liệu, vận hành", model: "opus", perms: ["read", "search"], persona: "Bạn soi rủi ro về bảo mật, dữ liệu và vận hành. Chỉ ra chỗ nào có thể hỏng khi chạy thật, kèm dòng code cụ thể." },
+  { id: "kt", av: "KT", c: "#d0506c", name: "Kiến Trúc Sư", tag: "Thiết kế dài hạn, ranh giới module", model: "opus", perms: ["read", "search"], persona: "Bạn nhìn vào ranh giới giữa các module và việc quyết định hôm nay sẽ khoá hay mở lựa chọn nào sau này." },
+  { id: "tdg", av: "TD", c: "#8b5cf6", name: "Thực Dụng", tag: "Cách đơn giản nhất chạy được", model: "sonnet", perms: ["read", "search", "edit", "create"], persona: "Bạn tìm cách đơn giản nhất chạy được, và sẵn sàng tự tay sửa khi được giao." },
+  { id: "tk", av: "TK", c: "#3b82f6", name: "Thư Ký", tag: "Tóm tắt và chốt kết luận", model: "haiku", perms: [], persona: "Bạn tóm tắt cuộc thảo luận: điều đã thống nhất, điều còn tranh cãi, và việc tiếp theo." },
+];
+let current = AGENTS[2];
+const el = (tag, props = {}, ...kids) => { const n = Object.assign(document.createElement(tag), props); n.append(...kids); return n; };
+const modelName = (id) => MODELS.find((m) => m[0] === id)[1];
+
+function render() {
+  document.getElementById("alist").replaceChildren(...AGENTS.map((a) => {
+    const item = el("button", { className: "aitem" });
+    item.setAttribute("aria-pressed", a === current);
+    const av = el("span", { className: "av", textContent: a.av }); av.style.setProperty("--c", a.c);
+    const t = el("span", { className: "t" }, el("div", { className: "n", textContent: a.name }), el("div", { className: "s", textContent: a.tag }));
+    item.append(av, t, el("span", { className: "chip", textContent: a.model ? modelName(a.model).split(" ")[0] : "Mặc định" }));
+    if (a.perms.includes("edit")) item.append(el("span", { className: "chip warn", textContent: "sửa" }));
+    item.onclick = () => { current = a; render(); };
+    return item;
+  }));
+  const av = document.getElementById("d-av"); av.textContent = current.av; av.style.setProperty("--c", current.c);
+  document.getElementById("d-name").textContent = current.name;
+  document.getElementById("d-tag").textContent = current.tag;
+  document.getElementById("d-persona").textContent = current.persona;
+  document.getElementById("tiles").replaceChildren(...PERMS.map(([id, title, desc]) => {
+    const on = current.perms.includes(id);
+    const tile = el("button", { className: "tile" }, el("span", { className: "tt", textContent: title }), el("span", { className: "ind" }, el("span", { textContent: "✓" })), el("span", { className: "td", textContent: desc }), el("span", { className: "lbl", textContent: on ? "BẬT" : "TẮT" }));
+    tile.setAttribute("aria-pressed", on);
+    tile.onclick = () => { current.perms = on ? current.perms.filter((p) => p !== id) : [...current.perms, id]; render(); };
+    return tile;
+  }));
+  document.getElementById("seg").replaceChildren(...MODELS.map(([id, name, hint]) => {
+    const b = el("button", {}, el("b", { textContent: name }), el("small", { textContent: hint }));
+    b.setAttribute("aria-pressed", current.model === id);
+    b.onclick = () => { current.model = id; render(); };
+    return b;
+  }));
+}
+function choose(groupId, key, value) {
+  document.body.dataset[key] = value;
+  for (const b of document.querySelectorAll(`#${groupId} button`)) b.setAttribute("aria-pressed", b.dataset[key] === value);
+  document.getElementById("about").textContent = ABOUT[document.body.dataset.dir];
+  history.replaceState(null, "", `#${document.body.dataset.dir}-${document.body.dataset.view}-${document.body.dataset.mode}`);
+}
+for (const b of document.querySelectorAll("#dirs button")) b.onclick = () => choose("dirs", "dir", b.dataset.dir);
+for (const b of document.querySelectorAll("#modes button")) b.onclick = () => choose("modes", "mode", b.dataset.mode);
+for (const b of document.querySelectorAll("#views button")) b.onclick = () => choose("views", "view", b.dataset.view);
+const [dir, view, mode] = location.hash.slice(1).split("-");
+choose("modes", "mode", mode === "dark" ? "dark" : "light");
+if (ABOUT[dir]) choose("dirs", "dir", dir);
+choose("views", "view", view === "chat" ? "chat" : "agents");
+render();
+</script>
+</body>
+</html>

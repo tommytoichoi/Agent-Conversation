@@ -44,6 +44,7 @@ export function loadConfig(defaults: () => Config): Config {
     }
     config.roles ??= [];
     config.overrides ??= {};
+    config.projects ??= {};
   }
   return config;
 }
@@ -61,6 +62,11 @@ export function listRooms(): Room[] {
 
 export function getRoom(id: string): Room | undefined {
   return listRooms().find((room) => room.id === id);
+}
+
+export function setRooms(next: Room[]): void {
+  rooms = next;
+  saveRooms();
 }
 
 export function saveRooms(): void {
@@ -111,6 +117,28 @@ export function listMessages(roomId: string): Message[] {
 export function appendMessage(message: Message): void {
   listMessages(message.roomId).push(message);
   fs.appendFileSync(messagesFile(message.roomId), `${JSON.stringify(message)}\n`);
+}
+
+/** Moves a room's messages to another room id, passing each one through `change`. */
+export function moveMessages(fromId: string, toId: string, change: (message: Message) => Message): void {
+  const incoming = listMessages(fromId).map((message) => change({ ...message, roomId: toId }));
+  const moved = fromId === toId ? incoming : [...listMessages(toId), ...incoming].sort((a, b) => a.at - b.at);
+  if (moved.length) fs.writeFileSync(messagesFile(toId), moved.map((message) => `${JSON.stringify(message)}\n`).join(""));
+  messageCache.set(toId, moved);
+  if (fromId !== toId) {
+    messageCache.delete(fromId);
+    fs.rmSync(messagesFile(fromId), { force: true });
+  }
+}
+
+/** Copies the config, the rooms and every message into a folder next to them. Returns the folder, or nothing when it already exists. */
+export function backupData(name: string): string | undefined {
+  const target = path.join(DATA_DIR, name);
+  if (fs.existsSync(target)) return undefined;
+  fs.mkdirSync(target, { recursive: true });
+  for (const file of [CONFIG_FILE, ROOMS_FILE]) if (fs.existsSync(file)) fs.copyFileSync(file, path.join(target, path.basename(file)));
+  if (fs.existsSync(MESSAGES_DIR)) fs.cpSync(MESSAGES_DIR, path.join(target, "messages"), { recursive: true });
+  return target;
 }
 
 export function clearMessages(roomId: string): void {

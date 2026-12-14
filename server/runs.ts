@@ -7,12 +7,12 @@
  */
 import { EventEmitter } from "node:events";
 import path from "node:path";
-import { getAgent, getConfig, getProject, listAgents } from "./agents.ts";
+import { getAgent, getConfig, getProjectInfo, listAgents, listProjects, permsIn } from "./agents.ts";
 import { runClaudeTurn } from "./claude.ts";
-import { discoverProjects, overviewSnapshot, projectSnapshot } from "./projects.ts";
+import { overviewSnapshot, projectSnapshot } from "./projects.ts";
 import { type Scope, systemPrompt, turnPrompt } from "./prompts.ts";
 import { appendMessage, getRoom, listMessages, SANDBOX_DIR } from "./store.ts";
-import type { Agent, Message, Room, TurnSpec } from "./types.ts";
+import type { Agent, Message, Perm, Project, Room, TurnSpec } from "./types.ts";
 import { newId } from "./util.ts";
 
 export const MAX_ROUNDS = 5;
@@ -70,9 +70,17 @@ function mentioned(text: string, members: Agent[]): Agent[] {
   return found;
 }
 
-function debatePlan(members: Agent[], rounds: number): TurnSpec[] {
-  // Agents that bring facts (a project's state, the overview) go first, so the role agents have something to argue about.
-  const order = [...members.filter((member) => member.kind !== "role"), ...members.filter((member) => member.kind === "role")];
+/** The projects attached to a room, in the order they were attached. */
+function projectsOf(room: Room): Project[] {
+  const byId = new Map(listProjects().map((project) => [project.id, project]));
+  return (room.projectIds ?? []).flatMap((id) => byId.get(id) ?? []);
+}
+
+function debatePlan(room: Room, members: Agent[], rounds: number): TurnSpec[] {
+  // Agents that bring facts (a project's status, the overview) go first, so the others have something to argue about.
+  const projects = projectsOf(room);
+  const informed = (member: Agent): boolean => member.kind === "overview" || projects.some((project) => permsIn(member, project).includes("progress"));
+  const order = [...members.filter(informed), ...members.filter((member) => !informed(member))];
   const plan: TurnSpec[] = [];
   for (let round = 1; round <= rounds; round++) {
     for (const member of order) plan.push({ agentId: member.id, mode: "debate", round, rounds });
@@ -98,19 +106,20 @@ export function postUserMessage(room: Room, text: string): Message {
   emit("message", { roomId: room.id, message });
   const members = membersOf(room);
   const named = mentioned(text, members);
-  if (room.kind === "dm") {
-    start(room, members.slice(0, 1).map((agent) => ({ agentId: agent.id, mode: "reply", round: 1, rounds: 1 })));
-  } else if (named.length) {
+  if (room.kind !== "dm" && named.length) {
     start(room, named.map((agent) => ({ agentId: agent.id, mode: "mention", round: 1, rounds: 1 })));
+  } else if (room.kind === "group") {
+    start(room, debatePlan(room, members, room.rounds));
   } else {
-    start(room, debatePlan(members, room.rounds));
+    // A direct chat has one member. In a project's room the first member answers; the rest speak when named or when a round is asked for.
+    start(room, members.slice(0, 1).map((agent) => ({ agentId: agent.id, mode: "reply", round: 1, rounds: 1 })));
   }
   return message;
 }
 
-/** One more pass of the group on what has been said so far, without a new admin message. */
+/** One pass of every member on what has been said so far, without a new admin message. */
 export function continueRoom(room: Room, rounds = 1): void {
-  start(room, debatePlan(membersOf(room), Math.min(Math.max(rounds, 1), MAX_ROUNDS)));
+  start(room, debatePlan(room, membersOf(room), Math.min(Math.max(rounds, 1), MAX_ROUNDS)));
 }
 
 export function concludeRoom(room: Room, agentId?: string): string | undefined {
@@ -157,39 +166,56 @@ async function drain(roomId: string): Promise<void> {
   }
 }
 
-async function snapshotFor(agent: Agent): Promise<string | undefined> {
-  if (agent.kind === "project") {
-    const project = getProject(agent.id);
-    return project ? projectSnapshot(project) : undefined;
-  }
+async function snapshotFor(agent: Agent, scope: Scope): Promise<string | undefined> {
   if (agent.kind === "overview") {
-    const agents = listAgents();
-    const visible = new Set(agents.filter((each) => each.kind === "project" && !each.hidden).map((each) => each.id));
-    const handles = new Map(agents.map((each) => [each.id, each.handle]));
-    return overviewSnapshot(discoverProjects().filter((project) => visible.has(project.id)), handles);
+    const shown = listProjects().filter((project) => !project.hidden);
+    return overviewSnapshot(shown.flatMap((project) => {
+      const info = getProjectInfo(project.id);
+      return info ? [{ ...info, name: project.name }] : [];
+    }));
   }
-  return undefined;
+  const snapshots: string[] = [];
+  for (const project of scope.progress) {
+    const info = getProjectInfo(project.id);
+    if (info) snapshots.push(await projectSnapshot({ ...info, name: project.name }));
+  }
+  return snapshots.length ? snapshots.join("\n\n==========\n\n") : undefined;
 }
 
+const FILE_PERMS: Perm[] = ["read", "search", "edit"];
+
 /**
- * What this agent may do with files on this turn.
+ * What this agent may reach on this turn.
  *
- * A project agent reaches its own project; a role agent reaches the projects that have an
- * agent in the room. Edit rights count only when the admin addressed the agent directly:
- * in an open round every member speaks, and they would all be changing files at once.
+ * Each project attached to the room is checked on its own (the agent's defaults, adjusted by
+ * that project's exception). Projects where the agent has no file permission are left out of
+ * reach. Tools cannot be limited per folder, so across the projects that remain the agent
+ * gets only what it is allowed in every one of them.
+ *
+ * Changing files counts only when the admin addressed the agent directly: in an open round
+ * every member speaks, and they would all be changing files at once.
  */
-function scopeFor(agent: Agent, members: Agent[], turn: TurnSpec): Scope {
-  const candidates = agent.kind === "project" ? [agent] : agent.kind === "role" ? members.filter((member) => member.kind === "project") : [];
-  const projects = candidates.filter((project) => project.projectPath && !project.missing);
-  const granted = projects.length ? (agent.access ?? "none") : "none";
+function scopeFor(agent: Agent, room: Room, turn: TurnSpec): Scope {
+  const attached = projectsOf(room);
+  if (agent.kind === "overview") return { room: attached, files: [], perms: [], progress: [], editHeld: false };
+  const each = attached.map((project) => ({ project, perms: permsIn(agent, project) }));
+  const reachable = each.filter(({ project, perms }) => !project.missing && FILE_PERMS.some((perm) => perms.includes(perm)));
+  const shared = FILE_PERMS.filter((perm) => reachable.length > 0 && reachable.every(({ perms }) => perms.includes(perm)));
   const direct = turn.mode === "reply" || turn.mode === "mention";
-  return { level: granted === "edit" && !direct ? "read" : granted, projects, editHeld: granted === "edit" && !direct };
+  const editHeld = shared.includes("edit") && !direct;
+  return {
+    room: attached,
+    files: shared.length ? reachable.map(({ project }) => project) : [],
+    perms: editHeld ? shared.filter((perm) => perm !== "edit") : shared,
+    progress: each.filter(({ perms }) => perms.includes("progress")).map(({ project }) => project),
+    editHeld,
+  };
 }
 
 /** A changed file as the admin would name it: relative to its project, with the project named when several are in reach. */
-function displayPath(file: string, projects: Agent[]): string {
+function displayPath(file: string, projects: Project[]): string {
   for (const project of projects) {
-    const relative = path.relative(project.projectPath!, file);
+    const relative = path.relative(project.projectPath, file);
     if (relative && !relative.startsWith("..") && !path.isAbsolute(relative)) {
       const shown = relative.split(path.sep).join("/");
       return projects.length > 1 ? `${project.name}: ${shown}` : shown;
@@ -198,11 +224,7 @@ function displayPath(file: string, projects: Agent[]): string {
   return file;
 }
 
-const TOOLS: Record<Scope["level"], string[]> = {
-  none: [],
-  read: ["Read", "Grep", "Glob"],
-  edit: ["Read", "Grep", "Glob", "Edit", "Write"],
-};
+const TOOLS: Record<string, string[]> = { read: ["Read"], search: ["Grep", "Glob"], edit: ["Edit", "Write"] };
 
 async function takeTurn(room: Room, turn: TurnSpec, run: RoomRun): Promise<void> {
   const agent = getAgent(turn.agentId);
@@ -229,8 +251,8 @@ async function takeTurn(room: Room, turn: TurnSpec, run: RoomRun): Promise<void>
     const allAgents = listAgents();
     const members = membersOf(room);
     const { userName, defaultModel } = getConfig();
-    const scope = scopeFor(agent, members, turn);
-    const dirs = scope.level === "none" ? [] : scope.projects.map((project) => project.projectPath!);
+    const scope = scopeFor(agent, room, turn);
+    const dirs = scope.files.map((project) => project.projectPath);
     const result = await runClaudeTurn({
       systemPrompt: systemPrompt(agent, room, members, userName, scope),
       prompt: turnPrompt({
@@ -238,14 +260,14 @@ async function takeTurn(room: Room, turn: TurnSpec, run: RoomRun): Promise<void>
         room,
         agents: new Map(allAgents.map((each) => [each.id, each])),
         messages: listMessages(room.id),
-        snapshot: await snapshotFor(agent),
+        snapshot: await snapshotFor(agent, scope),
         userName,
         turn,
       }),
       cwd: dirs[0] ?? SANDBOX_DIR,
       addDirs: dirs.slice(1),
-      tools: TOOLS[scope.level],
-      allowEdits: scope.level === "edit",
+      tools: scope.perms.flatMap((perm) => TOOLS[perm] ?? []),
+      allowEdits: scope.perms.includes("edit"),
       model: agent.model?.trim() || defaultModel?.trim() || undefined,
       signal: abort.signal,
       onText: (text) => {
@@ -262,14 +284,15 @@ async function takeTurn(room: Room, turn: TurnSpec, run: RoomRun): Promise<void>
       id: messageId,
       roomId: room.id,
       author: agent.id,
-      text: result.text,
+      // Agents read a transcript of "@handle: text" lines and sometimes sign their own reply the same way.
+      text: result.text.replace(new RegExp(`^\\s*@${agent.handle}\\s*[:,-]\\s*`, "i"), ""),
       at: Date.now(),
       costUsd: result.costUsd,
       durationMs: result.durationMs,
       model: result.model,
       error: result.error,
       stopped: result.aborted || undefined,
-      editedFiles: result.editedFiles.length ? result.editedFiles.map((file) => displayPath(file, scope.projects)) : undefined,
+      editedFiles: result.editedFiles.length ? result.editedFiles.map((file) => displayPath(file, scope.files)) : undefined,
     };
   } catch (error) {
     message = { id: messageId, roomId: room.id, author: agent.id, text: "", at: Date.now(), error: (error as Error).message };
@@ -277,7 +300,7 @@ async function takeTurn(room: Room, turn: TurnSpec, run: RoomRun): Promise<void>
     clearTimeout(timer);
   }
 
-  if (room.kind === "group" && turn.mode === "debate") {
+  if (turn.mode === "debate") {
     message.round = turn.round;
     message.rounds = turn.rounds;
   }

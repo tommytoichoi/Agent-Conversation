@@ -5,13 +5,26 @@ const state = {
   defaultModel: "",
   models: [], // the choices in the model picker
   agents: [],
+  projects: [],
   rooms: [],
   maxRounds: 5,
+  view: "room", // "room" or "agents"
   roomId: null,
+  agentId: null, // the agent open on the Agents page
   messages: new Map(), // roomId -> Message[]
   live: new Map(), // roomId -> turn being written right now
   showHidden: false,
+  savedAt: 0,
+  openExceptions: new Set(), // "agentId:projectId" rows the admin opened but has not changed yet
 };
+
+/** The four things an agent can be allowed to do in a project. */
+const PERMS = [
+  { id: "read", name: "Đọc file", short: "ĐỌC", desc: "Mở và đọc nội dung file trong project." },
+  { id: "search", name: "Tìm trong code", short: "TÌM", desc: "Tìm file theo tên và tìm chữ trong code." },
+  { id: "progress", name: "Xem tiến độ", short: "TIẾN ĐỘ", desc: "Mỗi lượt nhận trạng thái git và nhật ký Claude Code của project." },
+  { id: "edit", name: "Sửa và tạo file", short: "SỬA", desc: "Chỉ khi bạn hỏi thẳng agent này. Không chạy được lệnh." },
+];
 
 // ------------------------------------------------------------------ helpers
 
@@ -42,8 +55,11 @@ async function api(method, url, body) {
 }
 
 const agentById = (id) => state.agents.find((agent) => agent.id === id);
+const projectById = (id) => state.projects.find((project) => project.id === id);
 const roomById = (id) => state.rooms.find((room) => room.id === id);
 const currentRoom = () => roomById(state.roomId);
+const membersOf = (room) => room.memberIds.map(agentById).filter(Boolean);
+const projectsOf = (room) => (room.projectIds ?? []).map(projectById).filter(Boolean);
 
 function initials(name) {
   const words = name.split(/[\s\-_./]+/).filter(Boolean);
@@ -51,10 +67,14 @@ function initials(name) {
   return letters.toUpperCase();
 }
 
-function avatar(agent, small) {
-  if (!agent) return h("div", { class: `avatar${small ? " sm" : ""}`, style: "background: var(--ink-3)" }, "?");
-  return h("div", { class: `avatar${small ? " sm" : ""}`, style: `background:${agent.color}`, title: `${agent.name} (@${agent.handle})` }, initials(agent.name));
+function avatar(agent, size) {
+  const cls = `avatar${size ? ` ${size}` : ""}`;
+  if (!agent) return h("div", { class: cls, style: "background: var(--ink3)" }, "?");
+  return h("div", { class: cls, style: `background:${agent.color}`, title: `${agent.name} (@${agent.handle})` }, initials(agent.name));
 }
+
+/** Projects and groups get a square mark, so they never read as someone who speaks. */
+const pico = (name) => h("div", { class: "pico" }, initials(name));
 
 function relTime(ts) {
   const minutes = Math.round((Date.now() - ts) / 60000);
@@ -74,8 +94,58 @@ function modelLabel(id) {
   return state.models.find((model) => model.id === id)?.name ?? id.replace(/^claude-/, "").replace(/-\d{8}$/, "");
 }
 
+/** The same, for tight spots: with no model set anywhere it just says "default". */
+const modelShort = (id) => (id ? modelLabel(id) : "mặc định");
+
 /** The model an agent's next turn will use: its own, else the app-wide default. */
 const effectiveModel = (agent) => agent?.model || state.defaultModel;
+
+/** What an agent may do in one project: its defaults, adjusted by that project's exception. Mirrors the server. */
+function permsIn(agent, project) {
+  const exception = project.exceptions?.[agent.id];
+  if (!exception) return agent.perms;
+  const removed = new Set(exception.remove);
+  if (removed.has("read")) removed.add("edit");
+  const set = new Set([...agent.perms.filter((perm) => !removed.has(perm)), ...exception.add]);
+  if (set.has("edit")) set.add("read");
+  return PERMS.map((perm) => perm.id).filter((id) => set.has(id));
+}
+
+/** A permission list with one entry flipped. Changing files needs opening them, so the two move together. */
+function flipped(perms, id) {
+  const set = new Set(perms);
+  if (set.has(id)) {
+    set.delete(id);
+    if (id === "read") set.delete("edit");
+  } else {
+    set.add(id);
+    if (id === "edit") set.add("read");
+  }
+  return PERMS.map((perm) => perm.id).filter((each) => set.has(each));
+}
+
+/** Runs a change that is saved as soon as it is made, then redraws from what the server now holds. */
+async function save(task) {
+  try {
+    await task();
+    state.savedAt = Date.now();
+  } catch (error) {
+    alert(error.message);
+  }
+  await loadState();
+}
+
+// -------------------------------------------------------------------- theme
+
+const darkMedia = matchMedia("(prefers-color-scheme: dark)");
+const themeChoice = () => localStorage.getItem("theme") ?? "auto";
+
+function applyTheme() {
+  const choice = themeChoice();
+  document.documentElement.dataset.theme = (choice === "auto" ? darkMedia.matches : choice === "dark") ? "dark" : "light";
+}
+
+darkMedia.addEventListener("change", applyTheme);
 
 // ----------------------------------------------------------------- markdown
 
@@ -139,83 +209,154 @@ function markdown(source) {
   return out.join("");
 }
 
-// ------------------------------------------------------------------ sidebar
+// ------------------------------------------------------------------ popover
 
 const sidebar = document.getElementById("sidebar");
 const main = document.getElementById("main");
 const modalRoot = document.getElementById("modal-root");
 
-function agentRow(agent) {
-  const room = roomById(`dm_${agent.id}`);
-  let sub = agent.tagline;
-  if (agent.kind === "project") sub = agent.missing ? "Thư mục không còn" : `Hoạt động ${relTime(agent.lastActivity)}`;
+let closePopover = () => {};
+
+/** A small menu under the control that opened it. Closes on a choice, a click elsewhere, or Escape. */
+function popover(anchor, build) {
+  closePopover();
+  const close = () => {
+    pop.remove();
+    anchor.removeAttribute("aria-expanded");
+    document.removeEventListener("mousedown", outside, true);
+    document.removeEventListener("keydown", onKey, true);
+    closePopover = () => {};
+  };
+  const outside = (event) => !pop.contains(event.target) && close();
+  const onKey = (event) => {
+    if (event.key !== "Escape") return;
+    close();
+    anchor.focus();
+  };
+  const pop = h("div", { class: "pop", role: "menu" }, build(close));
+  document.body.append(pop);
+  anchor.setAttribute("aria-expanded", "true");
+  const box = anchor.getBoundingClientRect();
+  pop.style.left = `${Math.max(8, Math.min(box.left, innerWidth - pop.offsetWidth - 12))}px`;
+  pop.style.top = `${Math.min(box.bottom + 6, innerHeight - pop.offsetHeight - 12)}px`;
+  document.addEventListener("mousedown", outside, true);
+  document.addEventListener("keydown", onKey, true);
+  closePopover = close;
+  pop.querySelector("button")?.focus();
+}
+
+const menuItem = (label, onPick, extra) => h("button", { class: `row${extra?.danger ? " danger" : ""}`, role: "menuitem", onclick: onPick }, extra?.lead, h("div", { class: "row-text" }, h("div", { class: "row-name" }, label), extra?.sub && h("div", { class: "row-sub" }, extra.sub)));
+
+// ------------------------------------------------------------------ sidebar
+
+function projectRow(project) {
+  const room = roomById(project.id);
+  // Before a project's room is first opened it will start with the progress reporter.
+  const members = room ? membersOf(room) : state.agents.filter((agent) => agent.id === "r_tiendo" && !agent.hidden);
   return h(
     "button",
     {
-      class: `row${state.roomId === `dm_${agent.id}` ? " active" : ""}${agent.hidden ? " dim" : ""}`,
-      onclick: () => openAgent(agent.id),
-      title: `${agent.kind === "project" ? agent.projectPath : agent.tagline}\nModel: ${modelLabel(effectiveModel(agent))}`,
+      class: `row${state.view === "room" && state.roomId === project.id ? " active" : ""}${project.hidden ? " dim" : ""}`,
+      title: project.projectPath,
+      onclick: () => openProject(project.id),
     },
-    avatar(agent),
-    h("div", { class: "row-text" }, h("div", { class: "row-name" }, agent.name), h("div", { class: "row-sub" }, sub)),
-    agent.access === "edit" && h("span", { class: "tag warn", title: "Agent này được sửa file khi bạn nhắn riêng hoặc @gọi tên" }, "sửa code"),
-    room?.running && h("span", { class: "pulse", title: "Đang trả lời" }),
+    pico(project.name),
+    h("div", { class: "row-text" }, h("div", { class: "row-name" }, project.name), h("div", { class: "row-sub" }, project.missing ? "Thư mục không còn" : `Hoạt động ${relTime(project.lastActivity)}`)),
+    room?.running
+      ? h("span", { class: "pulse", title: "Đang trả lời" })
+      : h("div", { class: "stack" }, members.slice(0, 3).map((agent) => avatar(agent, "sm")), members.length > 3 && h("span", { class: "more" }, `+${members.length - 3}`)),
+  );
+}
+
+function roomRow(room, lead, name, sub) {
+  return h(
+    "button",
+    { class: `row${state.view === "room" && state.roomId === room.id ? " active" : ""}`, onclick: () => openRoom(room.id) },
+    lead,
+    h("div", { class: "row-text" }, h("div", { class: "row-name" }, name), h("div", { class: "row-sub" }, sub)),
+    room.running && h("span", { class: "pulse", title: "Đang trả lời" }),
   );
 }
 
 function renderSidebar() {
   const keepScroll = sidebar.querySelector(".side-scroll")?.scrollTop ?? 0;
-  const visible = (agent) => state.showHidden || !agent.hidden;
-  const overview = state.agents.filter((agent) => agent.kind === "overview");
-  const projects = state.agents.filter((agent) => agent.kind === "project");
-  const roles = state.agents.filter((agent) => agent.kind === "role");
-  const hiddenCount = state.agents.filter((agent) => agent.hidden).length;
+  const overview = state.agents.find((agent) => agent.kind === "overview");
+  const projects = state.projects.filter((project) => state.showHidden || !project.hidden);
+  const hiddenCount = state.projects.filter((project) => project.hidden).length;
   const groups = state.rooms.filter((room) => room.kind === "group").sort((a, b) => b.lastAt - a.lastAt);
+  // Direct chats with role agents are started from the Agents page; they are listed here once they hold something.
+  const directs = state.rooms.filter((room) => room.kind === "dm" && room.memberIds[0] !== overview?.id && agentById(room.memberIds[0]) && (room.lastText || room.id === state.roomId));
+  const overviewRoom = overview && roomById(`dm_${overview.id}`);
 
   const scroll = h(
     "div",
     { class: "side-scroll" },
-    overview.map(agentRow),
-    h("div", { class: "side-label" }, "Group", h("button", { class: "icon-btn", title: "Tạo group", onclick: () => groupModal() }, "+")),
-    groups.length
-      ? groups.map((room) =>
-          h(
-            "button",
-            { class: `row${state.roomId === room.id ? " active" : ""}`, onclick: () => openRoom(room.id) },
-            h("div", { class: "avatar group" }, initials(room.name)),
-            h("div", { class: "row-text" }, h("div", { class: "row-name" }, room.name), h("div", { class: "row-sub" }, room.lastText || `${room.memberIds.length} agent`)),
-            room.running && h("span", { class: "pulse", title: "Đang thảo luận" }),
-          ),
-        )
-      : h("div", { class: "side-empty" }, "Chưa có group nào."),
-    h("div", { class: "side-label" }, "Project"),
-    projects.filter(visible).length ? projects.filter(visible).map(agentRow) : h("div", { class: "side-empty" }, "Chưa thấy project nào dùng Claude Code."),
-    h("div", { class: "side-label" }, "Vai trò", h("button", { class: "icon-btn", title: "Tạo agent vai trò", onclick: () => agentModal() }, "+")),
-    roles.filter(visible).map(agentRow),
+    overview &&
+      h(
+        "button",
+        { class: `row${state.view === "room" && state.roomId === `dm_${overview.id}` ? " active" : ""}`, onclick: () => openAgent(overview.id) },
+        avatar(overview),
+        h("div", { class: "row-text" }, h("div", { class: "row-name" }, overview.name), h("div", { class: "row-sub" }, overview.tagline)),
+        overviewRoom?.running && h("span", { class: "pulse", title: "Đang trả lời" }),
+      ),
+    h("div", { class: "side-label" }, "Project", h("button", { class: "icon-btn", title: "Quét lại danh sách project", "aria-label": "Quét lại danh sách project", onclick: () => loadState(true) }, "↻")),
+    projects.length ? projects.map(projectRow) : h("div", { class: "side-empty" }, "Chưa thấy project nào dùng Claude Code."),
+    h("div", { class: "side-label" }, "Group", h("button", { class: "icon-btn", title: "Tạo group", "aria-label": "Tạo group", onclick: () => groupModal() }, "+")),
+    groups.length ? groups.map((room) => roomRow(room, pico(room.name), room.name, room.lastText || `${room.memberIds.length} agent`)) : h("div", { class: "side-empty" }, "Chưa có group nào."),
+    directs.length > 0 && h("div", { class: "side-label" }, "Nhắn riêng"),
+    directs.map((room) => {
+      const agent = agentById(room.memberIds[0]);
+      return roomRow(room, avatar(agent), agent.name, room.lastText || agent.tagline);
+    }),
   );
 
+  const theme = themeChoice();
+  const themeButton = (value, label) =>
+    h(
+      "button",
+      {
+        "aria-pressed": String(theme === value),
+        onclick: () => {
+          localStorage.setItem("theme", value);
+          applyTheme();
+          renderSidebar();
+        },
+      },
+      label,
+    );
+
   sidebar.replaceChildren(
-    h("div", { class: "side-head" }, h("h1", null, "Agent Conversation"), h("button", { class: "icon-btn", title: "Quét lại project", onclick: () => loadState(true) }, "↻")),
+    h("div", { class: "side-head" }, h("h1", null, "Agent Conversation")),
     scroll,
     h(
       "div",
       { class: "side-foot" },
-      hiddenCount > 0 &&
-        h(
-          "label",
-          null,
-          h("input", {
-            type: "checkbox",
-            checked: state.showHidden,
-            onchange: (event) => {
-              state.showHidden = event.target.checked;
-              renderSidebar();
-            },
-          }),
-          `Hiện ${hiddenCount} agent đang ẩn`,
-        ),
-      h("button", { class: "link", onclick: modelsModal, title: "Chọn model cho từng agent" }, `Model: ${modelLabel(state.defaultModel)}`),
-      h("button", { class: "link", onclick: renameUser, title: "Đổi tên agent dùng để gọi bạn" }, `Bạn là: ${state.userName}`),
+      h(
+        "button",
+        { class: `row${state.view === "agents" ? " active" : ""}`, onclick: () => openAgents() },
+        h("div", { class: "pico" }, String(state.agents.length)),
+        h("div", { class: "row-text" }, h("div", { class: "row-name" }, "Agents"), h("div", { class: "row-sub" }, "Quyền, model, vai trò")),
+      ),
+      h("div", { class: "seg mini", role: "group", "aria-label": "Giao diện sáng hay tối" }, themeButton("light", "Sáng"), themeButton("dark", "Tối"), themeButton("auto", "Theo máy")),
+      h(
+        "div",
+        { class: "meta" },
+        hiddenCount > 0 &&
+          h(
+            "label",
+            { class: "check" },
+            h("input", {
+              type: "checkbox",
+              checked: state.showHidden,
+              onchange: (event) => {
+                state.showHidden = event.target.checked;
+                renderSidebar();
+              },
+            }),
+            `Hiện ${hiddenCount} project đang ẩn`,
+          ),
+        h("button", { class: "link", onclick: renameUser, title: "Đổi tên agent dùng để gọi bạn" }, `Bạn là: ${state.userName}`),
+      ),
     ),
   );
   scroll.scrollTop = keepScroll;
@@ -234,7 +375,15 @@ async function openAgent(agentId) {
   await openRoom(room.id);
 }
 
+async function openProject(projectId) {
+  const room = await api("POST", "/api/project-room", { projectId });
+  if (!roomById(room.id)) state.rooms.push(room);
+  await openRoom(room.id);
+}
+
 async function openRoom(roomId) {
+  closePopover();
+  state.view = "room";
   state.roomId = roomId;
   localStorage.setItem("roomId", roomId);
   history.replaceState(null, "", `#${roomId}`);
@@ -255,56 +404,113 @@ async function send(text) {
 }
 
 const act = (path, body) => api("POST", `/api/rooms/${state.roomId}/${path}`, body ?? {}).catch((error) => alert(error.message));
+const setMembers = (room, memberIds) => save(() => api("PATCH", `/api/rooms/${room.id}`, { memberIds }));
 
 function chatHeader(room) {
-  const dmAgent = room.kind === "dm" ? agentById(room.memberIds[0]) : null;
-  const members = room.memberIds.map(agentById).filter(Boolean);
+  const members = membersOf(room);
   const actions = [];
-  if (room.running) actions.push(h("button", { class: "btn danger", onclick: () => act("stop") }, "Dừng"));
+  let mark, title, sub;
+
+  if (room.running) actions.push(h("button", { class: "btn small danger", onclick: () => act("stop") }, "Dừng"));
+
   if (room.kind === "group") {
+    const projects = projectsOf(room);
+    mark = pico(room.name);
+    title = room.name;
+    sub = projects.length ? `Project: ${projects.map((project) => project.name).join(", ")}` : "Chưa gắn project nào, nên agent ở đây không đọc được code";
     const setRounds = (rounds) => api("PATCH", `/api/rooms/${room.id}`, { rounds }).catch((error) => alert(error.message));
     actions.push(
       h(
         "div",
         { class: "stepper optional", title: "Mỗi agent nói mấy lượt cho một tin nhắn của bạn" },
         "Vòng",
-        h("button", { class: "icon-btn", disabled: room.rounds <= 1, onclick: () => setRounds(room.rounds - 1) }, "−"),
+        h("button", { class: "icon-btn", "aria-label": "Bớt một vòng", disabled: room.rounds <= 1, onclick: () => setRounds(room.rounds - 1) }, "−"),
         h("b", null, String(room.rounds)),
-        h("button", { class: "icon-btn", disabled: room.rounds >= state.maxRounds, onclick: () => setRounds(room.rounds + 1) }, "+"),
+        h("button", { class: "icon-btn", "aria-label": "Thêm một vòng", disabled: room.rounds >= state.maxRounds, onclick: () => setRounds(room.rounds + 1) }, "+"),
       ),
-      h("button", { class: "btn", title: "Cho cả group nói thêm một vòng", onclick: () => act("continue") }, "Thêm vòng"),
-      h("button", { class: "btn", title: "Nhờ Thư Ký tổng kết cuộc thảo luận", onclick: () => act("conclude") }, "Chốt"),
-      h("button", { class: "icon-btn", title: "Sửa group", onclick: () => groupModal(room) }, "⚙"),
+      h("button", { class: "btn small", title: "Cho cả group nói thêm một vòng", onclick: () => act("continue") }, "Thêm vòng"),
+      h("button", { class: "btn small", title: "Nhờ Thư Ký tổng kết cuộc thảo luận", onclick: () => act("conclude") }, "Chốt"),
+      h("button", { class: "btn small", onclick: () => groupModal(room) }, "Sửa"),
     );
-  } else if (dmAgent) {
-    actions.push(
-      h("button", { class: "btn optional", onclick: () => clearHistory(room) }, "Xoá lịch sử"),
-      h("button", { class: "icon-btn", title: "Sửa agent", onclick: () => agentModal(dmAgent) }, "⚙"),
-    );
+  } else if (room.kind === "project") {
+    const project = projectById(room.id);
+    mark = pico(room.name);
+    title = room.name;
+    sub = project ? `${project.projectPath} · hoạt động ${relTime(project.lastActivity)}` : "Project này không còn trong danh sách";
+    if (members.length > 1) {
+      actions.push(
+        h("button", { class: "btn small", title: "Mỗi agent trong phòng nói một lượt về những gì đã trao đổi", onclick: () => act("continue") }, "Hỏi cả phòng"),
+        h("button", { class: "btn small optional", title: "Nhờ Thư Ký tổng kết cuộc trao đổi", onclick: () => act("conclude") }, "Chốt"),
+      );
+    }
+    if (project) actions.push(h("button", { class: "btn small", onclick: () => projectModal(project) }, "Sửa"));
+  } else {
+    const agent = members[0];
+    mark = avatar(agent);
+    title = agent?.name ?? room.name;
+    sub = agent ? `@${agent.handle} · ${agent.tagline} · ${modelLabel(effectiveModel(agent))}` : "Agent này đã bị xoá";
+    actions.push(h("button", { class: "btn small optional", onclick: () => clearHistory(room) }, "Xoá lịch sử"));
+    if (agent) actions.push(h("button", { class: "btn small", onclick: () => openAgents(agent.id) }, agent.kind === "role" ? "Quyền và model" : "Model"));
   }
-  const sub =
-    room.kind === "group"
-      ? members.map((agent) => `@${agent.handle}`).join("  ·  ") || "Chưa có agent"
-      : dmAgent
-        ? dmAgent.kind === "project"
-          ? `${dmAgent.projectPath} · ${modelLabel(effectiveModel(dmAgent))}`
-          : `@${dmAgent.handle} · ${dmAgent.tagline} · ${modelLabel(effectiveModel(dmAgent))}`
-        : "Agent này đã bị xoá";
+
+  return h("div", { class: "chat-head" }, mark, h("div", { class: "chat-title" }, h("div", { class: "name" }, title), h("div", { class: "sub", title: sub }, sub)), h("div", { class: "head-actions" }, actions));
+}
+
+/** Who is in the room. This is where agents are added to a project and taken out again. */
+function memberStrip(room) {
+  if (room.kind === "dm") return null;
+  const members = membersOf(room);
+  const projects = projectsOf(room);
+
+  const chips = members.map((agent, index) => {
+    const lead = room.kind === "project" && index === 0;
+    const canEdit = agent.kind === "role" && projects.some((project) => permsIn(agent, project).includes("edit"));
+    const open = (event) =>
+      popover(event.currentTarget, (close) => [
+        room.kind === "project" &&
+          !lead &&
+          menuItem("Đặt làm người trả lời chính", () => (close(), setMembers(room, [agent.id, ...room.memberIds.filter((id) => id !== agent.id)])), { sub: "Tin nhắn thường sẽ do agent này trả lời" }),
+        menuItem(agent.kind === "role" ? "Quyền và model" : "Model", () => (close(), openAgents(agent.id)), { sub: "Mở trang Agents" }),
+        menuItem("Bỏ khỏi phòng", () => (close(), setMembers(room, room.memberIds.filter((id) => id !== agent.id))), { danger: true }),
+      ]);
+    return h(
+      "button",
+      { class: "member", "aria-haspopup": "menu", title: `${agent.name} (@${agent.handle}) · ${agent.tagline}`, onclick: open },
+      avatar(agent, "sm"),
+      h("span", { class: "m-name" }, agent.name),
+      lead && members.length > 1 && h("span", { class: "m-tag" }, "trả lời chính"),
+      h("span", { class: "m-meta" }, modelShort(effectiveModel(agent))),
+      canEdit && h("span", { class: "m-edit", title: "Được sửa file ở đây khi bạn hỏi thẳng agent này" }, "sửa file"),
+    );
+  });
+
+  const add = (event) =>
+    popover(event.currentTarget, (close) => {
+      const rest = state.agents.filter((agent) => !agent.hidden && !room.memberIds.includes(agent.id));
+      return [
+        rest.map((agent) => menuItem(agent.name, () => (close(), setMembers(room, [...room.memberIds, agent.id])), { lead: avatar(agent, "sm"), sub: agent.tagline })),
+        !rest.length && h("div", { class: "pop-note" }, "Mọi agent đã ở trong phòng này."),
+        menuItem("Tạo agent mới", () => (close(), agentModal()), { sub: "Mở trang Agents" }),
+      ];
+    });
+
   return h(
     "div",
-    { class: "chat-head" },
-    room.kind === "group" ? h("div", { class: "avatar group" }, initials(room.name)) : avatar(dmAgent),
-    h("div", { class: "chat-title" }, h("div", { class: "name" }, room.kind === "dm" && dmAgent ? dmAgent.name : room.name), h("div", { class: "sub", title: sub }, sub)),
-    h("div", { class: "head-actions" }, actions),
+    { class: "members" },
+    chips,
+    !members.length && h("span", { class: "empty" }, "Phòng chưa có agent nào."),
+    h("button", { class: "btn small", "aria-haspopup": "menu", onclick: add }, "+ Thêm agent"),
   );
 }
+
+const chatTop = (room) => h("div", { class: "chat-top" }, chatHeader(room), memberStrip(room));
 
 function messageEl(message, live) {
   if (message.author === "user") {
     return h("div", { class: "msg me" }, h("div", { class: "msg-body" }, h("div", { class: "msg-meta" }, clock(message.at)), h("div", { class: "bubble", html: inline(escapeHtml(message.text)) })));
   }
   const agent = agentById(message.author);
-  const meta = [h("span", { class: "who", style: `color:${agent?.color ?? "inherit"}` }, agent?.name ?? "Agent đã xoá")];
+  const meta = [h("span", { class: "who" }, agent?.name ?? "Agent đã xoá")];
   if (message.kind === "summary") meta.push(h("span", { class: "tag" }, "Tổng kết"));
   if (message.rounds > 1) meta.push(h("span", { class: "tag" }, `vòng ${message.round}/${message.rounds}`));
   if (!live) {
@@ -317,28 +523,30 @@ function messageEl(message, live) {
   const body = [h("div", { class: "msg-meta" }, meta)];
   if (message.text) body.push(h("div", { class: `bubble${live ? " caret" : ""}`, html: markdown(message.text) }));
   if (live && (message.activity || !message.text)) body.push(h("div", { class: "activity" }, h("span", { class: "pulse" }), message.activity || "Đang viết"));
-  if (message.editedFiles?.length) body.push(h("div", { class: "edited", title: "Xem lại bằng git diff trong project" }, h("b", null, "Đã sửa: "), message.editedFiles.join(", ")));
+  if (message.editedFiles?.length) body.push(h("div", { class: "edited", title: "Xem lại bằng git diff trong project" }, "ĐÃ SỬA: ", message.editedFiles.join(", ")));
   if (message.error) body.push(h("div", { class: "error" }, message.error));
   return h("div", { class: `msg${message.kind === "summary" ? " summary" : ""}`, "data-id": message.id }, avatar(agent), h("div", { class: "msg-body" }, body));
 }
 
 function emptyHint(room) {
-  const agent = room.kind === "dm" ? agentById(room.memberIds[0]) : null;
+  const members = membersOf(room);
+  const ideas = (list) => h("div", { class: "chips" }, list.map((idea) => h("button", { class: "btn small", onclick: () => send(idea) }, idea)));
   if (room.kind === "group") {
     return h("div", { class: "hint" }, "Gửi đề bài để bắt đầu. Mỗi agent sẽ lần lượt nói, đủ số vòng thì dừng và chờ bạn.", h("br"), "Gõ @ để hỏi riêng một agent.");
   }
-  const ideas =
-    agent?.kind === "project"
-      ? ["Tiến độ tới đâu rồi?", "Lần cuối tôi làm gì ở đây?", "Còn việc gì dang dở?"]
-      : agent?.kind === "overview"
-        ? ["Hôm nay các project sao rồi?", "Tôi đang bỏ dở việc gì?", "Nên làm tiếp project nào trước?"]
-        : [];
-  return h(
-    "div",
-    { class: "hint" },
-    agent?.kind === "project" ? "Agent này đọc log Claude Code và git của project để trả lời. Nó chỉ đọc, không sửa gì." : agent?.kind === "overview" ? "Hỏi nhanh tình hình tất cả project." : "Nhắn để trò chuyện, hoặc thêm agent này vào một group.",
-    h("div", { class: "chips" }, ideas.map((idea) => h("button", { class: "btn", onclick: () => send(idea) }, idea))),
-  );
+  if (room.kind === "project") {
+    if (!members.length) return h("div", { class: "hint" }, "Phòng này chưa có agent nào. Bấm “+ Thêm agent” ở trên để đưa một agent vào.");
+    return h(
+      "div",
+      { class: "hint" },
+      `Hỏi về project này, ${members[0].name} sẽ trả lời.`,
+      members.length > 1 && [h("br"), "Gõ @ để hỏi agent khác trong phòng."],
+      ideas(["Tiến độ tới đâu rồi?", "Lần cuối tôi làm gì ở đây?", "Còn việc gì dang dở?"]),
+    );
+  }
+  const agent = members[0];
+  if (agent?.kind === "overview") return h("div", { class: "hint" }, "Hỏi nhanh tình hình tất cả project.", ideas(["Hôm nay các project sao rồi?", "Tôi đang bỏ dở việc gì?", "Nên làm tiếp project nào trước?"]));
+  return h("div", { class: "hint" }, "Nhắn riêng thì không gắn project nào, nên agent không đọc được code.", h("br"), "Muốn agent xem code, thêm nó vào phòng của project.");
 }
 
 function renderMessages() {
@@ -362,45 +570,51 @@ function renderMessages() {
 }
 
 function renderChat() {
+  closePopover();
   const room = currentRoom();
   if (!room) {
+    delete main.dataset.roomId;
     main.replaceChildren(
       h(
         "div",
         { class: "welcome" },
-        h("h2", null, "Chọn một agent để bắt đầu"),
+        h("h2", null, "Chọn một phòng để bắt đầu"),
         h(
           "ul",
           null,
           h("li", null, h("b", null, "Tổng Quản"), " trả lời nhanh tình hình mọi project."),
-          h("li", null, "Mỗi ", h("b", null, "project"), " có một agent đọc log Claude Code và git của project đó."),
-          h("li", null, "Tạo ", h("b", null, "group"), ", thêm agent project và agent vai trò vào để tụi nó tranh luận một đề bài."),
+          h("li", null, "Mỗi ", h("b", null, "project"), " là một phòng chat. Agent Tiến Độ có sẵn trong đó, bạn thêm agent khác vào khi cần."),
+          h("li", null, "Trang ", h("b", null, "Agents"), " là nơi bật tắt quyền và chọn model cho từng agent."),
+          h("li", null, "Tạo ", h("b", null, "group"), " để nhiều agent tranh luận một đề bài."),
         ),
       ),
     );
     return;
   }
-  const draft = main.querySelector("textarea")?.value ?? "";
+  const draft = main.querySelector(".composer textarea")?.value ?? "";
   const sameRoom = main.dataset.roomId === room.id;
   main.dataset.roomId = room.id;
+  main.dataset.roster = room.memberIds.join();
   const composer = buildComposer(room, sameRoom ? draft : "");
-  main.replaceChildren(chatHeader(room), h("div", { class: "messages" }, h("div", { class: "messages-inner" })), composer);
+  main.replaceChildren(chatTop(room), h("div", { class: "messages" }, h("div", { class: "messages-inner" })), composer);
   renderMessages();
   const box = main.querySelector(".messages");
   box.scrollTop = box.scrollHeight;
 }
 
-/** Only the header depends on run state and member lists; keep the composer (and its draft) in place. */
-function refreshHeader() {
+/** The header and member strip depend on run state and settings; keep the composer (and its draft) in place. */
+function refreshTop() {
   const room = currentRoom();
-  const head = main.querySelector(".chat-head");
-  if (room && head) head.replaceWith(chatHeader(room));
+  const top = main.querySelector(".chat-top");
+  if (!room || !top) return;
+  closePopover();
+  top.replaceWith(chatTop(room));
 }
 
 // ----------------------------------------------------------------- composer
 
 function buildComposer(room, draft) {
-  const members = room.memberIds.map(agentById).filter(Boolean);
+  const members = membersOf(room);
   const pop = h("div", { class: "mention-pop", hidden: true });
   let options = [];
   let picked = 0;
@@ -408,7 +622,8 @@ function buildComposer(room, draft) {
   const textarea = h("textarea", {
     rows: 1,
     value: draft,
-    placeholder: room.kind === "group" ? "Gửi đề bài cho cả group, hoặc @tên để hỏi riêng…" : "Nhắn tin…",
+    "aria-label": "Tin nhắn",
+    placeholder: room.kind === "group" ? "Gửi đề bài cho cả group, hoặc @tên để hỏi riêng…" : room.kind === "project" && members.length > 1 ? "Nhắn tin, hoặc @tên để hỏi agent khác…" : "Nhắn tin…",
     oninput: () => {
       resize();
       suggest();
@@ -440,10 +655,10 @@ function buildComposer(room, draft) {
 
   function suggest() {
     const before = textarea.value.slice(0, textarea.selectionStart);
-    const match = room.kind === "group" ? /(?:^|\s)@([a-z0-9-]*)$/i.exec(before) : null;
+    const match = room.kind !== "dm" ? /(?:^|\s)@([a-z0-9-]*)$/i.exec(before) : null;
     if (!match) return void (pop.hidden = true);
     const typed = match[1].toLowerCase();
-    options = [...members.map((agent) => ({ handle: agent.handle, label: agent.name, agent })), { handle: "all", label: "Tất cả agent trong group" }].filter(
+    options = [...members.map((agent) => ({ handle: agent.handle, label: agent.name, agent })), { handle: "all", label: "Tất cả agent trong phòng" }].filter(
       (option) => option.handle.startsWith(typed) || option.label.toLowerCase().includes(typed),
     );
     picked = 0;
@@ -457,7 +672,7 @@ function buildComposer(room, draft) {
         h(
           "button",
           { class: `row${index === picked ? " active" : ""}`, onmousedown: (event) => (event.preventDefault(), choose(option)) },
-          option.agent ? avatar(option.agent, true) : h("div", { class: "avatar sm group" }, "∗"),
+          option.agent ? avatar(option.agent, "sm") : h("div", { class: "pico", style: "width:22px;height:22px" }, "∗"),
           h("div", { class: "row-text" }, h("div", { class: "row-name" }, `@${option.handle}`), h("div", { class: "row-sub" }, option.label)),
         ),
       ),
@@ -482,20 +697,297 @@ function buildComposer(room, draft) {
     send(text);
   }
 
+  let note = "Enter để gửi · Shift+Enter xuống dòng";
+  if (room.kind === "group") note += " · Nhắn giữa chừng thì agent đang nói sẽ nói xong, rồi group chuyển sang tin mới của bạn";
+  if (room.kind === "project" && members.length > 1) note = `Tin thường: ${members[0].name} trả lời · @tên: hỏi agent khác · @all: hỏi cả phòng`;
+
   queueMicrotask(resize);
+  return h("div", { class: "composer-wrap" }, h("div", { class: "composer" }, pop, textarea, h("button", { class: "btn primary", onclick: submit }, "Gửi")), h("div", { class: "composer-note" }, note));
+}
+
+// ------------------------------------------------------------- agents page
+
+function openAgents(agentId) {
+  closePopover();
+  state.view = "agents";
+  if (agentId) state.agentId = agentId;
+  if (!agentById(state.agentId)) state.agentId = (state.agents.find((agent) => agent.kind === "role") ?? state.agents[0])?.id ?? null;
+  history.replaceState(null, "", `#agents${state.agentId ? `/${state.agentId}` : ""}`);
+  renderSidebar();
+  renderAgents();
+}
+
+/** The models as a row of choices. `inherit` describes what "follow the default" resolves to. */
+function modelChoice(current, inherit, onPick) {
+  const known = state.models.some((model) => model.id === current);
+  const choice = (id, title, small, pressed, tip) => h("button", { "aria-pressed": String(pressed), title: tip, onclick: () => onPick(id) }, h("b", null, title), h("small", null, small));
   return h(
     "div",
-    { class: "composer-wrap" },
-    h("div", { class: "composer" }, pop, textarea, h("button", { class: "btn primary", onclick: submit }, "Gửi")),
-    h("div", { class: "composer-note" }, "Enter để gửi · Shift+Enter xuống dòng" + (room.kind === "group" ? " · Nhắn giữa chừng thì agent đang nói sẽ nói xong, rồi group chuyển sang tin mới của bạn" : "")),
+    { class: "seg", role: "group", "aria-label": "Model" },
+    choice("", "Mặc định", inherit, !current, "Dùng model mặc định chung"),
+    state.models.map((model) => choice(model.id, model.name, model.cost.replace(/^giá\s*/, ""), model.id === current, `${model.note} · ${model.cost}`)),
+    h(
+      "button",
+      {
+        "aria-pressed": String(Boolean(current) && !known),
+        title: "Tự nhập tên một model khác",
+        onclick: () => {
+          const id = prompt("Tên model, ví dụ claude-haiku-4-5:", known ? "" : current)?.trim();
+          if (id) onPick(id);
+        },
+      },
+      h("b", null, "Khác"),
+      h("small", null, current && !known ? current : "tự nhập tên"),
+    ),
   );
+}
+
+function agentList() {
+  const fallback = h(
+    "select",
+    { "aria-label": "Model mặc định chung", onchange: (event) => save(() => api("PATCH", "/api/config", { defaultModel: event.target.value })) },
+    h("option", { value: "", selected: !state.defaultModel }, "Mặc định của Claude Code"),
+    state.models.map((model) => h("option", { value: model.id, selected: model.id === state.defaultModel }, `${model.name} · ${model.cost}`)),
+    state.defaultModel && !state.models.some((model) => model.id === state.defaultModel) && h("option", { value: state.defaultModel, selected: true }, state.defaultModel),
+  );
+  return h(
+    "div",
+    { class: "alist" },
+    h("div", { class: "alist-top" }, h("h2", null, "Agents"), h("button", { class: "btn small primary", onclick: () => agentModal() }, "+ Tạo agent")),
+    h("div", { class: "default-model" }, h("span", { class: "label" }, "Model mặc định chung"), fallback),
+    state.agents.map((agent) =>
+      h(
+        "button",
+        { class: `aitem${agent.hidden ? " dim" : ""}`, "aria-pressed": String(agent.id === state.agentId), onclick: () => openAgents(agent.id) },
+        avatar(agent),
+        h("div", { class: "row-text" }, h("div", { class: "row-name" }, agent.name), h("div", { class: "row-sub" }, agent.hidden ? "Đang ẩn" : agent.tagline)),
+        h(
+          "div",
+          { class: "chips" },
+          h("span", { class: "chip", title: agent.model ? "Model riêng của agent này" : "Theo model mặc định chung" }, modelShort(effectiveModel(agent))),
+          agent.perms.includes("edit") && h("span", { class: "chip on" }, "sửa file"),
+        ),
+      ),
+    ),
+  );
+}
+
+function permTiles(agent) {
+  const set = (perms) => {
+    agent.perms = perms; // shown at once; the server's answer follows
+    renderAgents();
+    save(() => api("PATCH", `/api/agents/${agent.id}`, { perms }));
+  };
+  return h(
+    "div",
+    { class: "tiles" },
+    PERMS.map((perm) => {
+      const on = agent.perms.includes(perm.id);
+      return h(
+        "button",
+        { class: "tile", "aria-pressed": String(on), "data-perm": perm.id, onclick: () => set(flipped(agent.perms, perm.id)) },
+        h("span", { class: "tt" }, perm.name),
+        h("span", { class: "ind", "aria-hidden": "true" }),
+        h("span", { class: "td" }, perm.desc),
+        h("span", { class: "lbl" }, on ? "BẬT" : "TẮT"),
+      );
+    }),
+  );
+}
+
+function exceptionRows(agent) {
+  const key = (project) => `${agent.id}:${project.id}`;
+  const shown = state.projects.filter((project) => project.exceptions[agent.id] || state.openExceptions.has(key(project)));
+  const rest = state.projects.filter((project) => !shown.includes(project) && !project.hidden);
+  const setFor = (project, perms) => save(() => api("PATCH", `/api/projects/${project.id}`, { exception: { agentId: agent.id, perms } }));
+
+  const lines = shown.map((project) => {
+    const perms = permsIn(agent, project);
+    return h(
+      "div",
+      { class: "line", "data-project": project.id },
+      h("span", { class: "p", title: project.projectPath }, project.name),
+      h(
+        "div",
+        { class: "pchips" },
+        PERMS.map((perm) => {
+          const on = perms.includes(perm.id);
+          const differs = on !== agent.perms.includes(perm.id);
+          return h(
+            "button",
+            { class: `pchip${differs ? " diff" : ""}`, "aria-pressed": String(on), title: `${perm.name}: ${on ? "bật" : "tắt"} ở project này${differs ? ", khác mặc định" : ""}`, onclick: () => setFor(project, flipped(perms, perm.id)) },
+            perm.short,
+          );
+        }),
+      ),
+      h("span", { class: "sp" }),
+      h(
+        "button",
+        {
+          class: "link",
+          onclick: () => {
+            state.openExceptions.delete(key(project));
+            setFor(project, null);
+          },
+        },
+        "Bỏ ngoại lệ",
+      ),
+    );
+  });
+
+  const adder =
+    rest.length > 0 &&
+    h(
+      "div",
+      { class: "line" },
+      h(
+        "select",
+        {
+          "aria-label": "Thêm ngoại lệ cho một project",
+          onchange: (event) => {
+            if (!event.target.value) return;
+            state.openExceptions.add(`${agent.id}:${event.target.value}`);
+            renderAgents();
+          },
+        },
+        h("option", { value: "" }, "Thêm ngoại lệ cho project…"),
+        rest.map((project) => h("option", { value: project.id }, project.name)),
+      ),
+    );
+
+  return h("div", { class: "card exc" }, lines, adder);
+}
+
+function agentDetail(agent) {
+  if (!agent) return h("div", { class: "detail" }, h("div", { class: "detail-empty" }, "Chọn một agent ở bên trái."));
+  const isRole = agent.kind === "role";
+  const patch = (body) => save(() => api("PATCH", `/api/agents/${agent.id}`, body));
+  const onChange = (name) => (event) => event.target.value.trim() !== (agent[name] ?? "") && patch({ [name]: event.target.value });
+  const blurOnEnter = (event) => event.key === "Enter" && event.target.blur();
+
+  const parts = [
+    h(
+      "div",
+      { class: "dhead" },
+      avatar(agent, "lg"),
+      h(
+        "div",
+        { class: "dhead-text" },
+        h("input", { type: "text", class: "title-input", value: agent.name, "aria-label": "Tên agent", maxLength: 40, onchange: onChange("name"), onkeydown: blurOnEnter }),
+        h("div", { class: "handle" }, `@${agent.handle}`),
+      ),
+      h("button", { class: "btn", onclick: () => openAgent(agent.id) }, "Nhắn riêng"),
+    ),
+  ];
+
+  if (isRole) {
+    parts.push(
+      h("input", { type: "text", class: "tagline-input", value: agent.tagline, placeholder: "Một dòng mô tả, hiện dưới tên", "aria-label": "Mô tả ngắn", maxLength: 80, onchange: onChange("tagline"), onkeydown: blurOnEnter }),
+      h(
+        "section",
+        { class: "sec" },
+        h("h3", null, "Quyền"),
+        h("p", { class: "note" }, "Áp dụng ở mọi project agent này được thêm vào. Bấm một ô để bật hoặc tắt, thay đổi được lưu ngay."),
+        permTiles(agent),
+      ),
+    );
+  } else {
+    parts.push(h("section", { class: "sec" }, h("h3", null, "Quyền"), h("p", { class: "note" }, "Mỗi lượt, agent này nhận bản tóm tắt trạng thái của mọi project đang hiện. Nó không đụng tới file, nên không có ô quyền nào để bật.")));
+  }
+
+  parts.push(
+    h(
+      "section",
+      { class: "sec" },
+      h("h3", null, "Model"),
+      h("p", { class: "note" }, "Model nhỏ hơn thì nhanh hơn và đỡ tốn hạn mức. Giá ghi theo bảng giá API."),
+      modelChoice(agent.model ?? "", state.defaultModel ? modelLabel(state.defaultModel) : "Claude Code", (model) => patch({ model })),
+    ),
+  );
+
+  if (isRole) {
+    parts.push(
+      h(
+        "section",
+        { class: "sec" },
+        h("h3", null, "Ngoại lệ theo project"),
+        h("p", { class: "note" }, "Ở project nào cần khác với mặc định trên thì đặt riêng tại đây. Chấm cam đánh dấu ô khác mặc định."),
+        exceptionRows(agent),
+      ),
+    );
+  }
+
+  parts.push(
+    h(
+      "section",
+      { class: "sec" },
+      h("h3", null, isRole ? "Vai trò và cách tranh luận" : "Ghi chú cho agent"),
+      h("textarea", {
+        class: "persona-input",
+        value: agent.persona ?? "",
+        "aria-label": isRole ? "Vai trò và cách tranh luận" : "Ghi chú cho agent",
+        placeholder: isRole ? "Agent này nhìn vấn đề từ góc nào, quan tâm điều gì, tranh luận kiểu gì…" : "Điều agent nên biết khi báo cáo cho bạn (tuỳ chọn).",
+        onchange: onChange("persona"),
+      }),
+    ),
+  );
+
+  if (isRole) {
+    parts.push(
+      h(
+        "div",
+        { class: "danger-zone" },
+        h("button", { class: "switch", "aria-pressed": String(Boolean(agent.hidden)), onclick: () => patch({ hidden: !agent.hidden }) }, h("span", { class: "ind", "aria-hidden": "true" }), "Ẩn agent này khỏi danh sách thêm vào phòng"),
+        h("span", { class: "sp" }),
+        h(
+          "button",
+          {
+            class: "btn small danger",
+            onclick: () => {
+              if (!confirm(`Xoá agent "${agent.name}"? Nó sẽ rời mọi phòng, và cuộc nhắn riêng với nó bị xoá.`)) return;
+              state.agentId = null;
+              save(() => api("DELETE", `/api/agents/${agent.id}`));
+            },
+          },
+          "Xoá agent",
+        ),
+      ),
+    );
+  }
+
+  parts.push(h("div", { class: "saved", "aria-live": "polite" }, state.savedAt ? `Đã lưu lúc ${clock(state.savedAt)}` : ""));
+  return h("div", { class: "detail" }, h("div", { class: "detail-inner" }, parts));
+}
+
+function renderAgents() {
+  if (!agentById(state.agentId)) state.agentId = (state.agents.find((agent) => agent.kind === "role") ?? state.agents[0])?.id ?? null;
+  const old = main.querySelector(".agents-view");
+  const oldList = old?.querySelector(".alist");
+  const oldDetail = old?.querySelector(".detail");
+  const sameAgent = oldDetail?.dataset.agentId === state.agentId;
+  const list = agentList();
+  const listScroll = oldList?.scrollTop ?? 0;
+  // Never redraw a text box out from under someone typing in it; the detail is redrawn when they leave it.
+  if (sameAgent && oldDetail.contains(document.activeElement) && /^(INPUT|TEXTAREA)$/.test(document.activeElement.tagName)) {
+    oldList.replaceWith(list);
+    list.scrollTop = listScroll;
+    return;
+  }
+  const detail = agentDetail(agentById(state.agentId));
+  detail.dataset.agentId = state.agentId ?? "";
+  const detailScroll = sameAgent ? oldDetail.scrollTop : 0;
+  delete main.dataset.roomId;
+  main.replaceChildren(h("div", { class: "agents-view" }, list, detail));
+  list.scrollTop = listScroll;
+  detail.scrollTop = detailScroll;
 }
 
 // ------------------------------------------------------------------- modals
 
 function openModal(title, build) {
+  closePopover();
   const close = () => modalRoot.replaceChildren();
-  const error = h("div", { class: "form-error" });
+  const error = h("div", { class: "form-error", role: "alert" });
   const run = async (task) => {
     error.textContent = "";
     try {
@@ -505,62 +997,13 @@ function openModal(title, build) {
       error.textContent = failure.message;
     }
   };
-  const modal = h("div", { class: "modal", role: "dialog", "aria-modal": "true" }, h("h3", null, title), build({ close, run }), error);
+  const modal = h("div", { class: "modal", role: "dialog", "aria-modal": "true", "aria-label": title }, h("h3", null, title), build({ close, run }), error);
   const scrim = h("div", { class: "scrim", onmousedown: (event) => event.target === scrim && close(), onkeydown: (event) => event.key === "Escape" && close() }, modal);
   modalRoot.replaceChildren(scrim);
   modal.querySelector("input[type=text], textarea")?.focus();
 }
 
 const field = (label, control, hint) => h("label", { class: "field" }, h("span", null, label), control, hint && h("small", null, hint));
-
-/**
- * A model dropdown: "follow the default", the known models, and "other" with a box to type an id.
- * `inherit` is the label of the first choice. Read the choice with value().
- */
-function modelPicker(current, inherit) {
-  const OTHER = "__other";
-  const known = state.models.some((model) => model.id === current);
-  const custom = h("input", { type: "text", value: current && !known ? current : "", placeholder: "Tên model, ví dụ claude-haiku-4-5", hidden: !current || known, style: "margin-top:6px" });
-  const select = h(
-    "select",
-    {
-      onchange: () => {
-        custom.hidden = select.value !== OTHER;
-        if (!custom.hidden) custom.focus();
-      },
-    },
-    h("option", { value: "", selected: !current }, inherit),
-    state.models.map((model) => h("option", { value: model.id, selected: model.id === current }, `${model.name} · ${model.note} · ${model.cost}`)),
-    h("option", { value: OTHER, selected: Boolean(current) && !known }, "Khác: tự nhập tên model"),
-  );
-  return { el: h("div", null, select, custom), value: () => (select.value === OTHER ? custom.value.trim() : select.value) };
-}
-
-/** Every agent's model in one place. */
-function modelsModal() {
-  openModal("Model cho từng agent", ({ close, run }) => {
-    const fallback = modelPicker(state.defaultModel, "Mặc định của Claude Code");
-    const agents = state.agents.filter((agent) => state.showHidden || !agent.hidden);
-    const rows = agents.map((agent) => ({ agent, picker: modelPicker(agent.model ?? "", "Theo mặc định chung") }));
-    const save = () =>
-      run(async () => {
-        if (fallback.value() !== state.defaultModel) await api("PATCH", "/api/config", { defaultModel: fallback.value() });
-        for (const { agent, picker } of rows) {
-          if (picker.value() !== (agent.model ?? "")) await api("PATCH", `/api/agents/${agent.id}`, { model: picker.value() });
-        }
-        await loadState();
-      });
-    return [
-      field("Mặc định chung", fallback.el, "Dùng cho mọi agent không chọn model riêng. Giá ghi theo bảng giá API, cho biết model nào ăn hạn mức nhanh hơn."),
-      h(
-        "div",
-        { class: "model-list" },
-        rows.map(({ agent, picker }) => h("div", { class: "model-row" }, avatar(agent, true), h("div", { class: "model-name", title: agent.name }, agent.name), picker.el)),
-      ),
-      h("div", { class: "modal-actions" }, h("span", { class: "spacer" }), h("button", { class: "btn", onclick: close }, "Huỷ"), h("button", { class: "btn primary", onclick: save }, "Lưu")),
-    ];
-  });
-}
 
 async function clearHistory(room) {
   if (!confirm(`Xoá toàn bộ tin nhắn trong "${room.name}"?`)) return;
@@ -569,8 +1012,28 @@ async function clearHistory(room) {
   renderMessages();
 }
 
+/** A scrolling list of things to tick. */
+function checklist(items, chosen, lead, sub, none) {
+  return h(
+    "div",
+    { class: "picker" },
+    items.length
+      ? items.map((item) =>
+          h(
+            "label",
+            null,
+            h("input", { type: "checkbox", checked: chosen.has(item.id), onchange: (event) => (event.target.checked ? chosen.add(item.id) : chosen.delete(item.id)) }),
+            lead(item),
+            h("div", { class: "row-text" }, h("div", { class: "row-name" }, item.name), h("div", { class: "row-sub" }, sub(item))),
+          ),
+        )
+      : h("div", { class: "none" }, none),
+  );
+}
+
 function groupModal(room) {
-  const chosen = new Set(room?.memberIds ?? []);
+  const members = new Set(room?.memberIds ?? []);
+  const projects = new Set(room?.projectIds ?? []);
   openModal(room ? "Sửa group" : "Tạo group", ({ close, run }) => {
     const name = h("input", { type: "text", value: room?.name ?? "", placeholder: "Ví dụ: Đổi API đăng nhập" });
     const rounds = h(
@@ -578,32 +1041,25 @@ function groupModal(room) {
       null,
       Array.from({ length: state.maxRounds }, (_, index) => h("option", { value: String(index + 1), selected: (room?.rounds ?? 2) === index + 1 }, `${index + 1} vòng`)),
     );
-    const section = (label, agents) =>
-      agents.length
-        ? [
-            h("div", { class: "side-label" }, label),
-            agents.map((agent) =>
-              h(
-                "label",
-                null,
-                h("input", { type: "checkbox", checked: chosen.has(agent.id), onchange: (event) => (event.target.checked ? chosen.add(agent.id) : chosen.delete(agent.id)) }),
-                avatar(agent, true),
-                h("div", { class: "row-text" }, h("div", { class: "row-name" }, agent.name), h("div", { class: "row-sub" }, agent.kind === "project" ? agent.projectPath : agent.tagline)),
-              ),
-            ),
-          ]
-        : [];
-    const usable = state.agents.filter((agent) => !agent.hidden || chosen.has(agent.id));
     const save = () =>
       run(async () => {
-        const body = { name: name.value, rounds: Number(rounds.value), memberIds: [...chosen] };
+        const body = { name: name.value, rounds: Number(rounds.value), memberIds: [...members], projectIds: [...projects] };
         const saved = room ? await api("PATCH", `/api/rooms/${room.id}`, body) : await api("POST", "/api/rooms", body);
         await loadState();
         if (!room) await openRoom(saved.id);
       });
     return [
       field("Tên group", name),
-      field("Agent tham gia", h("div", { class: "picker" }, section("Vai trò", usable.filter((agent) => agent.kind === "role")), section("Project", usable.filter((agent) => agent.kind === "project")), section("Khác", usable.filter((agent) => agent.kind === "overview"))), "Agent project và Tổng Quản nói trước. Agent vai trò đọc được code của những project có agent trong group này, theo quyền bạn đặt cho từng agent."),
+      field(
+        "Agent tham gia",
+        checklist(state.agents.filter((agent) => !agent.hidden || members.has(agent.id)), members, (agent) => avatar(agent, "sm"), (agent) => agent.tagline, "Chưa có agent nào."),
+        "Agent xem được tiến độ và Tổng Quản nói trước, để các agent khác có dữ kiện mà bàn.",
+      ),
+      field(
+        "Project được bàn tới",
+        checklist(state.projects.filter((project) => !project.hidden || projects.has(project.id)), projects, (project) => pico(project.name), (project) => project.projectPath, "Chưa thấy project nào."),
+        "Agent trong group đọc được code của những project này, theo quyền của từng agent. Không chọn project nào thì cả group chỉ bàn trên lời nói.",
+      ),
       field("Số vòng cho mỗi tin nhắn của bạn", rounds, "Mỗi vòng, từng agent nói một lượt. Nhiều vòng thì tranh luận sâu hơn và tốn hạn mức Claude hơn."),
       h(
         "div",
@@ -612,7 +1068,7 @@ function groupModal(room) {
           h(
             "button",
             {
-              class: "btn danger",
+              class: "btn small danger",
               onclick: () =>
                 confirm(`Xoá group "${room.name}" và toàn bộ tin nhắn?`) &&
                 run(async () => {
@@ -624,7 +1080,7 @@ function groupModal(room) {
             },
             "Xoá group",
           ),
-        room && h("button", { class: "btn", onclick: () => (close(), clearHistory(room)) }, "Xoá lịch sử"),
+        room && h("button", { class: "btn small", onclick: () => (close(), clearHistory(room)) }, "Xoá lịch sử"),
         h("span", { class: "spacer" }),
         h("button", { class: "btn", onclick: close }, "Huỷ"),
         h("button", { class: "btn primary", onclick: save }, room ? "Lưu" : "Tạo group"),
@@ -633,74 +1089,51 @@ function groupModal(room) {
   });
 }
 
-function agentModal(agent) {
-  const isRole = !agent || agent.kind === "role";
-  openModal(agent ? `Sửa ${agent.name}` : "Tạo agent vai trò", ({ close, run }) => {
-    const name = h("input", { type: "text", value: agent?.name ?? "", placeholder: "Ví dụ: QA khó tính" });
-    const tagline = h("input", { type: "text", value: agent?.tagline ?? "", placeholder: "Một dòng mô tả, hiện dưới tên" });
-    const persona = h("textarea", {
-      value: agent?.persona ?? "",
-      placeholder: isRole ? "Agent này nhìn vấn đề từ góc nào, quan tâm điều gì, tranh luận kiểu gì…" : "Điều agent nên biết về project này mà log và code không nói (tuỳ chọn).",
-    });
-    const model = modelPicker(agent?.model ?? "", `Theo mặc định chung (${modelLabel(state.defaultModel)})`);
-    const hidden = h("input", { type: "checkbox", checked: Boolean(agent?.hidden) });
-    const hasAccess = agent?.kind !== "overview";
-    const current = agent?.access ?? "read";
-    const access = h(
-      "select",
-      null,
-      [
-        ["none", "Chỉ chat: không đọc file"],
-        ["read", "Chỉ đọc: đọc được code"],
-        ["edit", "Đọc và sửa: được sửa file khi bạn nhắn riêng hoặc @gọi tên"],
-      ].map(([value, label]) => h("option", { value, selected: current === value }, label)),
-    );
+/** A project has a name, a note and a place in the list. Models and permissions belong to agents. */
+function projectModal(project) {
+  openModal("Sửa project", ({ close, run }) => {
+    const name = h("input", { type: "text", value: project.name });
+    const note = h("textarea", { value: project.note, placeholder: "Điều các agent nên biết về project này mà log và code không nói (tuỳ chọn)." });
+    const hidden = h("input", { type: "checkbox", checked: project.hidden });
+    const room = roomById(project.id);
     const save = () =>
       run(async () => {
-        const body = { name: name.value, persona: persona.value, model: model.value() };
-        if (hasAccess) body.access = access.value;
-        if (isRole) body.tagline = tagline.value;
-        if (agent) body.hidden = hidden.checked;
-        if (agent) await api("PATCH", `/api/agents/${agent.id}`, body);
-        else await api("POST", "/api/agents", body);
+        await api("PATCH", `/api/projects/${project.id}`, { name: name.value, note: note.value, hidden: hidden.checked });
         await loadState();
       });
     return [
-      field("Tên", name, agent && !isRole ? "Để trống để dùng lại tên thư mục." : null),
-      isRole && field("Mô tả ngắn", tagline),
-      field(isRole ? "Vai trò và cách tranh luận" : "Ghi chú cho agent", persona),
-      hasAccess &&
-        field(
-          "Quyền với file",
-          access,
-          (isRole ? "Áp dụng cho các project có agent trong cùng group; nhắn riêng với agent vai trò thì không có project nào. " : "Áp dụng cho project này. ") +
-            "Trong vòng tranh luận chung thì không agent nào sửa file. Không mức nào chạy được lệnh.",
-        ),
-      field("Model", model.el, "Model nhỏ hơn thì đỡ tốn hạn mức. Đổi model cho mọi agent cùng lúc ở mục Model cuối thanh bên."),
-      agent?.kind === "project" && h("div", { class: "field" }, h("span", null, "Thư mục"), h("small", null, agent.projectPath)),
-      agent && agent.kind !== "overview" && h("label", { class: "field", style: "display:flex;gap:8px;align-items:center" }, hidden, "Ẩn agent này khỏi danh sách"),
+      field("Tên", name, "Để trống để dùng lại tên thư mục."),
+      field("Ghi chú cho các agent", note, "Mọi agent trong phòng của project này đều đọc được ghi chú."),
+      h("div", { class: "field" }, h("span", null, "Thư mục"), h("small", null, project.projectPath)),
+      h("label", { class: "check field" }, hidden, "Ẩn project này khỏi thanh bên"),
       h(
         "div",
         { class: "modal-actions" },
-        agent?.kind === "role" &&
-          h(
-            "button",
-            {
-              class: "btn danger",
-              onclick: () =>
-                confirm(`Xoá agent "${agent.name}" và cuộc trò chuyện riêng với nó?`) &&
-                run(async () => {
-                  await api("DELETE", `/api/agents/${agent.id}`);
-                  if (state.roomId === `dm_${agent.id}`) state.roomId = null;
-                  await loadState();
-                }),
-            },
-            "Xoá agent",
-          ),
+        room && h("button", { class: "btn small", onclick: () => (close(), clearHistory(room)) }, "Xoá lịch sử"),
         h("span", { class: "spacer" }),
         h("button", { class: "btn", onclick: close }, "Huỷ"),
-        h("button", { class: "btn primary", onclick: save }, agent ? "Lưu" : "Tạo agent"),
+        h("button", { class: "btn primary", onclick: save }, "Lưu"),
       ),
+    ];
+  });
+}
+
+function agentModal() {
+  openModal("Tạo agent", ({ close, run }) => {
+    const name = h("input", { type: "text", placeholder: "Ví dụ: QA khó tính" });
+    const tagline = h("input", { type: "text", placeholder: "Một dòng mô tả, hiện dưới tên" });
+    const persona = h("textarea", { placeholder: "Agent này nhìn vấn đề từ góc nào, quan tâm điều gì, tranh luận kiểu gì…" });
+    const create = () =>
+      run(async () => {
+        const made = await api("POST", "/api/agents", { name: name.value, tagline: tagline.value, persona: persona.value });
+        await loadState();
+        openAgents(made.id);
+      });
+    return [
+      field("Tên", name),
+      field("Mô tả ngắn", tagline),
+      field("Vai trò và cách tranh luận", persona, "Agent mới chỉ được đọc và tìm trong code. Quyền khác và model thì chỉnh ở trang Agents sau khi tạo."),
+      h("div", { class: "modal-actions" }, h("span", { class: "spacer" }), h("button", { class: "btn", onclick: close }, "Huỷ"), h("button", { class: "btn primary", onclick: create }, "Tạo agent")),
     ];
   });
 }
@@ -709,17 +1142,16 @@ function agentModal(agent) {
 
 async function loadState(rescan = false) {
   const data = await api("GET", `/api/state${rescan ? "?rescan" : ""}`);
-  Object.assign(state, { userName: data.userName, defaultModel: data.defaultModel ?? "", models: data.models ?? [], agents: data.agents, rooms: data.rooms, maxRounds: data.maxRounds });
+  Object.assign(state, { userName: data.userName, defaultModel: data.defaultModel ?? "", models: data.models ?? [], agents: data.agents, projects: data.projects ?? [], rooms: data.rooms, maxRounds: data.maxRounds });
   state.live = new Map(data.live.map((turn) => [turn.roomId, turn]));
   if (state.roomId && !roomById(state.roomId)) state.roomId = null;
   renderSidebar();
+  if (state.view === "agents") return renderAgents();
   const room = currentRoom();
   // The composer's @ list is built from the members, so a changed roster needs a full redraw.
-  const roster = room?.memberIds.join() ?? "";
-  const sameRoster = main.dataset.roster === roster;
-  main.dataset.roster = roster;
+  const sameRoster = main.dataset.roster === (room?.memberIds.join() ?? "");
   if (room && main.dataset.roomId === state.roomId && sameRoster) {
-    refreshHeader();
+    refreshTop();
     renderMessages();
   } else {
     renderChat();
@@ -738,39 +1170,46 @@ function onEvent(event) {
     const roomId = state.roomId;
     state.messages.clear();
     loadState()
-      .then(() => roomId && roomById(roomId) && openRoom(roomId))
+      .then(() => state.view === "room" && roomId && roomById(roomId) && openRoom(roomId))
       .catch(console.error);
   } else if (event.type === "state") {
     reloadSoon();
   } else if (event.type === "message") {
     const list = state.messages.get(event.roomId);
     if (list && !list.some((message) => message.id === event.message.id)) list.push(event.message);
-    if (event.roomId === state.roomId) {
+    if (state.view === "room" && event.roomId === state.roomId) {
       renderMessages();
       const box = main.querySelector(".messages");
       if (box) box.scrollTop = box.scrollHeight;
     }
   } else if (event.type === "turn") {
     state.live.set(event.live.roomId, event.live);
-    if (event.live.roomId === state.roomId) renderMessages();
+    if (state.view === "room" && event.live.roomId === state.roomId) renderMessages();
   } else if (event.type === "turn_end") {
     state.live.delete(event.roomId);
     const list = state.messages.get(event.roomId);
     if (event.message && list && !list.some((message) => message.id === event.message.id)) list.push(event.message);
     const room = roomById(event.roomId);
     if (room && event.message) Object.assign(room, { lastAt: event.message.at, lastText: (event.message.text || event.message.error || "").replace(/[*_`#>|]/g, "").replace(/\s+/g, " ").trim().slice(0, 80) });
-    if (event.roomId === state.roomId) renderMessages();
+    if (state.view === "room" && event.roomId === state.roomId) renderMessages();
   } else if (event.type === "run") {
     const room = roomById(event.roomId);
     if (room) room.running = event.running;
     renderSidebar();
-    if (event.roomId === state.roomId) refreshHeader();
+    if (state.view === "room" && event.roomId === state.roomId) refreshTop();
   }
 }
 
-// The open room is in the address, so a reload or a bookmark comes back to it.
-state.roomId = location.hash.slice(1) || localStorage.getItem("roomId");
-renderChat();
+// The open page is in the address, so a reload or a bookmark comes back to it.
+const start = location.hash.slice(1);
+if (start === "agents" || start.startsWith("agents/")) {
+  state.view = "agents";
+  state.agentId = start.split("/")[1] ?? null;
+} else {
+  state.roomId = start || localStorage.getItem("roomId");
+}
+applyTheme();
+if (state.view === "room") renderChat();
 const source = new EventSource("/api/events");
 source.onmessage = (message) => onEvent(JSON.parse(message.data));
 // Relative times in the sidebar go stale otherwise.

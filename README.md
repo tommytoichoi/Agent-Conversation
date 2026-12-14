@@ -1,6 +1,6 @@
 # Agent Conversation
 
-App chat chạy trên máy của bạn. Mỗi project bạn từng mở bằng Claude Code có một agent đại diện để hỏi tiến độ, và bạn có thể lập group cho các agent tranh luận một đề bài.
+App chat chạy trên máy của bạn. Mỗi project bạn từng mở bằng Claude Code là một phòng chat để hỏi tiến độ, bạn thêm agent nào vào phòng nào tuỳ ý, và có thể lập group cho các agent tranh luận một đề bài.
 
 ## Chạy
 
@@ -15,35 +15,42 @@ Mở http://127.0.0.1:4317. Không cần `npm install` để chạy; lệnh đó
 ## Có gì
 
 - **Tổng Quản**: trả lời nhanh tình hình tất cả project.
-- **Agent project**: tự tạo từ `~/.claude/projects/`. Mỗi lượt, agent nhận trạng thái git và phần cuối log các phiên Claude Code gần đây của project, và được đọc file trong project.
-- **Agent vai trò**: Phản Biện, Soi Rủi Ro, Kiến Trúc Sư, Thực Dụng, Thư Ký. Sửa hoặc tạo thêm trong giao diện.
-- **Group**: thêm agent vào, gửi đề bài. Mỗi agent nói lần lượt, đủ số vòng thì dừng và chờ bạn.
-  - Muốn bàn về một project thì thêm agent của project đó vào group: agent vai trò chỉ thấy code của những project có agent trong cùng group. Agent project và Tổng Quản luôn nói trước.
+- **Phòng project**: tự tạo từ `~/.claude/projects/`, mỗi project một phòng. Project không có model hay quyền riêng; nó chỉ có tên, ghi chú cho agent, và danh sách agent bạn đưa vào.
+  - Agent **Tiến Độ** có sẵn trong mỗi phòng. Bấm **+ Thêm agent** để đưa agent khác vào, bấm vào thẻ một agent để bỏ nó ra hoặc đặt nó làm người trả lời chính.
+  - Tin nhắn thường thì agent đứng đầu trả lời. `@tên` để hỏi một agent khác, `@all` để cả phòng trả lời, **Hỏi cả phòng** để mỗi agent nói một lượt về những gì đã trao đổi.
+- **Trang Agents**: danh sách agent bên trái, chi tiết bên phải. Ở đó bạn bật tắt từng ô quyền, chọn model, đặt ngoại lệ theo project, sửa vai trò. Thay đổi được lưu ngay.
+  - Agent có sẵn: Tiến Độ, Phản Biện, Soi Rủi Ro, Kiến Trúc Sư, Thực Dụng, Thư Ký. Tạo thêm bằng **+ Tạo agent**.
+- **Group**: chọn agent và chọn project được bàn tới, rồi gửi đề bài. Mỗi agent nói lần lượt, đủ số vòng thì dừng và chờ bạn.
+  - Agent xem được tiến độ và Tổng Quản nói trước, để các agent khác có dữ kiện mà bàn.
   - `@tên` để hỏi riêng một agent, `@all` để cả group trả lời một lượt.
   - **Thêm vòng** cho cả group nói tiếp, **Chốt** để Thư Ký tổng kết, **Dừng** để ngắt ngay.
   - Nhắn giữa chừng thì agent đang nói sẽ nói xong, rồi group chuyển sang tin mới của bạn.
+- **Sáng và tối**: giao diện theo chế độ của máy, đổi tay ở chân thanh bên.
 
 Agent chỉ nói khi bạn làm gì đó. Không có lượt nào tự phát sinh.
 
-## Quyền với file
+## Quyền
 
-Mỗi agent project và agent vai trò có một mức quyền, đặt trong phần sửa agent (nút ⚙, ô "Quyền với file"):
+Mỗi agent có bốn ô quyền ở trang Agents. Agent mới tạo chỉ bật hai ô đầu.
 
-| Mức | Agent làm được gì |
+| Ô | Agent làm được gì |
 |---|---|
-| Không | Chỉ dựa vào snapshot và lịch sử chat |
-| Chỉ đọc (mặc định) | Đọc và tìm trong code (`Read`, `Grep`, `Glob`) |
-| Đọc và sửa | Thêm sửa và tạo file (`Edit`, `Write`) |
+| Đọc file | Mở và đọc file trong project (`Read`) |
+| Tìm trong code | Tìm file theo tên và tìm chữ trong code (`Grep`, `Glob`) |
+| Xem tiến độ | Mỗi lượt nhận trạng thái git và phần cuối log các phiên Claude Code gần đây của project |
+| Sửa và tạo file | Sửa và tạo file (`Edit`, `Write`). Bật ô này thì ô Đọc file cũng bật |
 
-- Agent project có quyền trên project của nó. Agent vai trò có quyền trên các project có agent trong cùng group; nhắn riêng với agent vai trò thì không có project nào. Tổng Quản không đụng tới file.
-- Quyền sửa chỉ có hiệu lực khi bạn gọi đích danh agent đó (`@tên` trong group, hoặc nhắn riêng). Trong vòng tranh luận chung và khi Chốt, mọi agent chỉ đọc.
-- Agent không ghi được ra ngoài thư mục project, và không mức nào chạy được lệnh. Agent sửa code xong không tự chạy test hay build được.
-- Tin nhắn có sửa file sẽ ghi dòng "Đã sửa: …" ở dưới. Xem lại thay đổi bằng `git diff` trong project.
+- Quyền áp dụng trên các project gắn với phòng: project của phòng đó, hoặc các project bạn chọn cho group. Nhắn riêng với một agent thì không có project nào, nên agent không đọc được gì. Tổng Quản không đụng tới file.
+- **Ngoại lệ theo project**: ở trang Agents, mỗi agent có thể được đặt quyền khác đi cho từng project (ví dụ được sửa ở project A, không được đọc ở project B). Chấm cam đánh dấu ô khác mặc định.
+- Group có nhiều project: agent chỉ được làm những gì nó được phép ở tất cả các project đó. Project nào agent không có quyền gì thì nằm ngoài tầm với của nó.
+- Quyền sửa chỉ có hiệu lực khi bạn hỏi thẳng agent đó: `@tên`, hoặc tin nhắn thường trong phòng project mà nó là người trả lời chính. Khi cả phòng nói lần lượt và khi Chốt, không agent nào sửa file.
+- Agent không ghi được ra ngoài thư mục project, và không ô nào cho chạy lệnh. Agent sửa code xong không tự chạy test hay build được.
+- Tin nhắn có sửa file sẽ ghi dòng "ĐÃ SỬA: …" ở dưới. Xem lại thay đổi bằng `git diff` trong project.
 - Agent đang sửa file không biết bạn có đang mở Claude Code trên cùng project hay không. Tránh để cả hai sửa cùng một file.
 
 ## Cách hoạt động
 
-Mỗi lượt nói là một tiến trình `claude -p` mới, không lưu phiên, tắt hook, plugin, CLAUDE.md và MCP của bạn, và chỉ có các tool mà mức quyền cho phép. Vì vậy:
+Mỗi lượt nói là một tiến trình `claude -p` mới, không lưu phiên, tắt hook, plugin, CLAUDE.md và MCP của bạn, và chỉ có các tool mà các ô quyền cho phép. Vì vậy:
 
 - Mỗi lượt tính vào hạn mức Claude Code của bạn. Group 4 agent, 3 vòng là 12 lượt cho một tin nhắn.
 - Mỗi lượt mất khoảng 20 giây, phần lớn là thời gian khởi động Claude Code.
@@ -51,7 +58,7 @@ Mỗi lượt nói là một tiến trình `claude -p` mới, không lưu phiên
 
 ## Model
 
-Mỗi agent dùng model riêng của nó, hoặc model mặc định chung nếu không chọn. Bấm **Model** ở cuối thanh bên để đặt mặc định chung và model của mọi agent trong một bảng; ô Model trong phần sửa agent cũng làm được cho từng agent.
+Mỗi agent dùng model riêng của nó, hoặc model mặc định chung nếu không chọn. Cả hai đều đặt ở trang Agents: model mặc định chung ở đầu danh sách, model riêng ở phần chi tiết của từng agent. Project không có model.
 
 | Lựa chọn | Hợp với | Giá so với Fable 5.2 |
 |---|---|---|
@@ -64,9 +71,11 @@ Giá tính theo bảng giá API, dùng để ước lượng model nào ăn hạ
 
 ## Dữ liệu
 
-Mọi thứ nằm trong `data/` (không đưa vào git): `config.json` giữ agent vai trò, mức quyền và các chỉnh sửa, `rooms.json` giữ danh sách phòng, `messages/` giữ tin nhắn từng phòng dạng JSONL.
+Mọi thứ nằm trong `data/` (không đưa vào git): `config.json` giữ agent, quyền, ngoại lệ và ghi chú của project, `rooms.json` giữ danh sách phòng, `messages/` giữ tin nhắn từng phòng dạng JSONL.
 
-Vì `data/` không vào git, máy khác clone repo về sẽ bắt đầu với lịch sử trống, 5 vai trò mặc định và danh sách project của chính máy đó. Muốn mang lịch sử theo thì trỏ `AGENT_CONV_DATA` tới một thư mục được đồng bộ. Lưu ý phòng nhắn riêng với agent project gắn với đường dẫn project trên từng máy, nên chỉ khớp khi đường dẫn giống nhau.
+Vì `data/` không vào git, máy khác clone repo về sẽ bắt đầu với lịch sử trống, các agent mặc định và danh sách project của chính máy đó. Muốn mang lịch sử theo thì trỏ `AGENT_CONV_DATA` tới một thư mục được đồng bộ. Lưu ý phòng của project gắn với đường dẫn project trên từng máy, nên chỉ khớp khi đường dẫn giống nhau.
+
+Dữ liệu từ bản cũ (mỗi project là một agent, quyền là một mức duy nhất) được tự chuyển sang cấu trúc mới ở lần chạy đầu. Trước khi chuyển, toàn bộ được chép sang `data/backup-truoc-v2/`.
 
 Server chỉ nghe trên `127.0.0.1` và từ chối yêu cầu từ trang web khác.
 
@@ -87,9 +96,10 @@ Server chỉ nghe trên `127.0.0.1` và từ chối yêu cầu từ trang web kh
 | `server/index.ts` | HTTP API, luồng sự kiện, file tĩnh |
 | `server/runs.ts` | Ai nói, mấy vòng, dừng, chen ngang |
 | `server/claude.ts` | Chạy một lượt bằng Claude Code headless |
-| `server/prompts.ts` | Lời dặn cho từng loại agent, vai trò mặc định |
+| `server/prompts.ts` | Lời dặn cho agent theo quyền của lượt đó, agent mặc định |
 | `server/models.ts` | Danh sách model để chọn |
 | `server/projects.ts` | Tìm project, đọc log phiên và git |
-| `server/agents.ts` | Danh sách agent |
+| `server/agents.ts` | Danh sách agent và project, quyền theo project, chuyển dữ liệu cũ |
 | `server/store.ts` | Lưu cấu hình, phòng, tin nhắn |
-| `web/` | Giao diện chat, không cần build |
+| `web/` | Giao diện, không cần build. Font nằm trong `web/fonts/` nên app không gọi ra ngoài |
+| `DESIGN.md` | Bảng màu, chữ, hình khối và quy ước của giao diện |
