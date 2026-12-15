@@ -908,6 +908,47 @@ input[type="checkbox"] {
   margin-top: 10px;
 }
 
+/* Work the overview agent passed on: the request as a quote, then the answer as a small bubble of its own. */
+.ho-why {
+  margin-top: 4px;
+  color: var(--ink2);
+  font-size: 13px;
+}
+
+.ho-ask {
+  margin-top: 6px;
+  color: var(--ink2);
+  font-size: 13px;
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+}
+
+.ho-ask::before {
+  content: "Nhờ: ";
+  color: var(--ink3);
+  font: 11px/1 var(--mono);
+  text-transform: uppercase;
+  letter-spacing: 0.04em;
+}
+
+.ho-reply {
+  margin-top: 8px;
+  border-radius: var(--r-m);
+  background: var(--surface);
+  box-shadow: var(--shadow);
+  padding: 8px 12px;
+  font-size: 13.5px;
+  overflow-wrap: anywhere;
+}
+
+.ho-reply > :first-child {
+  margin-top: 0;
+}
+
+.ho-reply > :last-child {
+  margin-bottom: 0;
+}
+
 .error {
   margin-top: 8px;
   padding: 8px 12px;

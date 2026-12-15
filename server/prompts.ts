@@ -1,6 +1,6 @@
 /** What each agent is told: who it is, how the room works, and what to do this turn. */
-import type { Agent, GitAction, Message, Perm, Project, Room, TurnSpec } from "./types.ts";
-import { localStamp } from "./util.ts";
+import type { Agent, GitAction, Handoff, Message, Perm, Project, Room, TurnSpec } from "./types.ts";
+import { clip, localStamp } from "./util.ts";
 
 export const DEFAULT_ROLES: Array<Pick<Agent, "id" | "name" | "handle" | "tagline" | "persona" | "perms">> = [
   {
@@ -65,6 +65,19 @@ export interface Team {
   rights: Map<string, string>;
   /** For the overview agent: every agent the admin set up, what each may do, and where it sits. */
   directory?: string;
+  /** For the overview agent: whether it may pass work on this turn ("held" in an open round, where nothing is passed on). */
+  handoff?: "open" | "held";
+}
+
+/** How the overview agent passes work to another agent, when it may. */
+function handoffAccess(team: Team, userName: string): string[] {
+  if (team.handoff !== "open") {
+    return [`You can pass work to one of these agents only when ${userName} addresses you directly. This turn is an open round, so name who could do it and what you would ask them.`];
+  }
+  return [
+    `You can pass work to one of these agents when ${userName} asks you to get something done or to ask someone ("nhờ nó đi", "giao cho ...", "bảo ... làm"). You end your message with one block per piece of work, written exactly like this:\n\`\`\`hand-off\n{"to": "<handle>", "room": "<project name or group name>", "message": "<the request, written as ${userName} would put it to that agent>"}\n\`\`\`\nOnce your message is posted, the app posts that request in that room as ${userName}'s own, marked as passed on by you, and the agent answers it there once, with the rights it has when ${userName} addresses it directly. Its answer is shown to ${userName} under your message and appears in this conversation on your next turn. You do not see it this turn, so say what you passed on and to whom, not that the work is done. A git push the agent asks for still waits for ${userName} to confirm it.`,
+    `Rules for passing work on:\n- "room" is a room the list above says that agent is in: the project's name for a project's room, or the group's name. An agent that is in no room of that project cannot be reached; say that ${userName} has to add it there first.\n- Ask an agent only for what its listed rights allow in that project. When the right is switched off, say which permission is missing instead of passing the work on.\n- The agent sees its own room's conversation and project, not this conversation. Put everything it needs in "message": which files, which commit message, what to report back.\n- At most 3 blocks in one message. The agent that receives the work cannot pass it further.\n- A block makes things happen in ${userName}'s projects, so write one only for work that ${userName}, in the message you are answering, asked you to pass on or get done. When they only ask who could do something, or it is unclear what exactly they want done, answer or ask, and offer to pass it on.`,
+  ];
 }
 
 const describe = (agent: Agent, team: Team): string => {
@@ -189,7 +202,8 @@ export function systemPrompt(agent: Agent, room: Room, members: Agent[], userNam
     );
     if (team.directory) {
       parts.push(
-        `You read and report; you cannot open files, change them or run git. Other agents can. These are the agents ${userName} has set up, what each may do, and where each sits:\n${team.directory}\nWhen a request needs something you cannot do, name the agent that has the right for it in that project and the room to ask it in, and offer the message ${userName} could send (for example "@handle ..."). Changing files and git commands happen only when ${userName} addresses that agent directly: a message that names it with @handle, or a plain message in a room where it answers first. You cannot pass work to another agent yourself. When no agent has the right, say which permission ${userName} would need to switch on, and for which agent, on the Agents page.`,
+        `You read and report; you cannot open files, change them or run git. Other agents can. These are the agents ${userName} has set up, what each may do, and where each sits:\n${team.directory}\nThe list is complete: an agent may do only what is listed for it there, and anything not listed (for example git revert when only commit and push are named) is switched off for it. An agent can work on a project only from a room that project is attached to: the project's own room, or a group that lists it. Where the agent with the right is not in such a room, say that ${userName} first has to add it there (the "+ Thêm agent" button in the project's room). When a request needs something you cannot do, name the agent that has the right for it in that project and the room it would be asked in. Changing files and git commands happen only when that agent is addressed directly: a message from ${userName} that names it with @handle, a plain message in a room where it answers first, or work you pass on at ${userName}'s request. When no agent has the right, say which permission ${userName} would need to switch on, and for which agent, on the Agents page.`,
+        ...handoffAccess(team, userName),
       );
     }
     if (agent.persona?.trim()) parts.push(`Notes from ${userName}:\n${agent.persona.trim()}`);
@@ -222,6 +236,32 @@ const MAX_TRANSCRIPT_CHARS = 60_000;
 
 const OUTCOME: Record<GitAction["status"], string> = { done: "ran", failed: "failed", waiting: "waiting for the admin to confirm", declined: "declined by the admin", skipped: "not run" };
 
+const PASSED: Record<Handoff["status"], string> = { sent: "passed on, no answer yet", answered: "answered", failed: "not answered", skipped: "not passed on" };
+
+// A push only ever runs after the admin pressed the button; said outright, so no agent reads a finished push as one nobody approved.
+const outcome = (action: GitAction): string => (action.do === "push" && action.status === "done" ? "ran after the admin confirmed it" : OUTCOME[action.status]);
+
+const gitLines = (actions: GitAction[] | undefined): string => (actions ?? []).map((action) => `\n[app, git ${action.do}, ${outcome(action)}: ${action.summary}]`).join("");
+
+/** What became of work the overview agent passed on, as it reads in the transcript. */
+function handoffLines(handoffs: Handoff[] | undefined, agents: Map<string, Agent>): string {
+  return (handoffs ?? [])
+    .map((handoff) => {
+      const to = agents.get(handoff.agentId)?.handle;
+      let line = `\n[app, work passed to ${to ? `@${to}` : "an agent"}, ${PASSED[handoff.status]}: ${handoff.summary}${handoff.detail ? `. ${handoff.detail}` : ""}]`;
+      if (handoff.text) line += `\n[the request was: ${clip(handoff.text, 600)}]`;
+      const reply = handoff.reply;
+      if (reply) {
+        if (reply.text) line += `\n[its answer: ${clip(reply.text, 900)}]`;
+        if (reply.editedFiles?.length) line += `\n[files it changed: ${reply.editedFiles.join(", ")}]`;
+        if (reply.error) line += `\n[its turn failed: ${clip(reply.error, 300)}]`;
+        line += gitLines(reply.actions);
+      }
+      return line;
+    })
+    .join("");
+}
+
 function transcript(messages: Message[], agents: Map<string, Agent>, userName: string): string {
   const lines: string[] = [];
   let used = 0;
@@ -229,9 +269,10 @@ function transcript(messages: Message[], agents: Map<string, Agent>, userName: s
   for (let i = messages.length - 1; i >= 0; i--) {
     const message = messages[i]!;
     // What the app did with the git commands a message asked for is part of what happened in the room.
-    const ran = (message.actions ?? []).map((action) => `\n[app, git ${action.do}, ${OUTCOME[action.status]}: ${action.summary}]`).join("");
+    const ran = gitLines(message.actions) + handoffLines(message.handoffs, agents);
     if (!message.text.trim() && !ran) continue;
-    const speaker = message.author === "user" ? `${userName} (admin)` : `@${agents.get(message.author)?.handle ?? "agent-da-xoa"}`;
+    const via = message.via ? `, passed on at their request by @${agents.get(message.via)?.handle ?? "agent-da-xoa"}` : "";
+    const speaker = message.author === "user" ? `${userName} (admin)${via}` : `@${agents.get(message.author)?.handle ?? "agent-da-xoa"}`;
     const line = `[${localStamp(message.at).slice(11)}] ${speaker}: ${message.text.trim()}${ran}`;
     if (used + line.length > MAX_TRANSCRIPT_CHARS && lines.length) {
       omitted = i + 1;
@@ -261,6 +302,8 @@ export function turnPrompt(input: {
   let instruction: string;
   if (turn.mode === "conclude") {
     instruction = `${userName} asked you to close this discussion. Write the wrap-up: the decision you would recommend and why; what everyone agreed on; which disagreements are still open and who holds each side; and the next steps. Represent each side fairly, including views you don't share. Up to about 250 words.`;
+  } else if (turn.handoff) {
+    instruction = `${userName} asked another agent to get something done, and that agent passed the request to you: it is the latest message addressed to you (@${agent.handle}), marked as passed on. It counts as ${userName} addressing you directly. Do what it asks, within what you are allowed, and report what you did and what you could not do. ${userName} reads your answer here and under the message of the agent that passed it on. You cannot pass work to anyone else.`;
   } else if (turn.mode === "mention") {
     instruction = `${userName} addressed you directly (@${agent.handle}). Answer them.`;
   } else if (turn.mode === "debate") {

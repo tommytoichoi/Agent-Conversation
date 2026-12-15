@@ -37,6 +37,39 @@ export interface GitAction {
   head?: string;
 }
 
+/** Where a piece of passed-on work came from: the overview agent's message that asked for it. */
+export interface HandoffRef {
+  roomId: string;
+  messageId: string;
+  id: string;
+}
+
+/**
+ * Work the overview agent passed to another agent, because the admin asked it to.
+ * The app posts the request in a room that agent sits in, and the agent answers it there
+ * as if the admin had addressed it directly. The agent that answers cannot pass work on.
+ */
+export interface Handoff {
+  id: string;
+  /** The agent it went to. Empty when the request named nobody the app knows. */
+  agentId: string;
+  /** The room it was posted in. */
+  roomId?: string;
+  /**
+   * sent: posted, no answer yet. answered: the agent's reply is in. failed: the turn broke,
+   * or never ran. skipped: not passed on (unknown agent, agent not in that room, and so on).
+   */
+  status: "sent" | "answered" | "failed" | "skipped";
+  /** One line for the admin: who got it and where, or what happened. */
+  summary: string;
+  /** The request that was passed on. */
+  text?: string;
+  /** Why it was not passed on. */
+  detail?: string;
+  /** The agent's answer, copied here so the admin sees it without changing rooms. */
+  reply?: { messageId: string; text: string; editedFiles?: string[]; actions?: GitAction[]; error?: string };
+}
+
 export interface Agent {
   id: string;
   kind: AgentKind;
@@ -123,6 +156,12 @@ export interface Message {
   editedFiles?: string[];
   /** Git commands the agent asked the app to run with this message. */
   actions?: GitAction[];
+  /** Work the overview agent passed to other agents with this message. */
+  handoffs?: Handoff[];
+  /** On a message authored "user": the agent that passed it on for the admin. */
+  via?: string;
+  /** On an agent's reply to passed-on work: where the request came from. */
+  handoffOf?: HandoffRef;
 }
 
 export type TurnMode = "reply" | "debate" | "mention" | "conclude";
@@ -132,6 +171,8 @@ export interface TurnSpec {
   mode: TurnMode;
   round: number;
   rounds: number;
+  /** This turn answers work that was passed on; the outcome is reported back there. */
+  handoff?: HandoffRef;
 }
 
 export interface Config {

@@ -14,7 +14,7 @@ import { execFile } from "node:child_process";
 import path from "node:path";
 import { forgetGit } from "./projects.ts";
 import type { GitAction, Perm, Project } from "./types.ts";
-import { clip, newId } from "./util.ts";
+import { type BlockRequest, clip, extractBlocks, newId } from "./util.ts";
 
 const MAX_ACTIONS = 4;
 
@@ -39,25 +39,10 @@ function git(cwd: string, args: string[], timeout = 30_000): Promise<Ran> {
 // ------------------------------------------------------------------ reading
 
 /** What an agent wrote in one block, before anything about it has been checked. */
-export type ActionRequest = Record<string, unknown>;
-
-const BLOCK = /```git-action[ \t]*\r?\n([\s\S]*?)```/g;
+export type ActionRequest = BlockRequest;
 
 /** Takes the git-action blocks out of a reply. Returns the reply without them, and the blocks in order. */
-export function extractActions(text: string): { text: string; requests: ActionRequest[] } {
-  const requests: ActionRequest[] = [];
-  const rest = text.replace(BLOCK, (_, body: string) => {
-    let value: unknown;
-    try {
-      value = JSON.parse(body);
-    } catch {
-      // Left as an empty request: it is reported as not understood.
-    }
-    requests.push(value && typeof value === "object" && !Array.isArray(value) ? (value as ActionRequest) : {});
-    return "";
-  });
-  return { text: requests.length ? rest.replace(/\n{3,}/g, "\n\n").trim() : text, requests };
-}
+export const extractActions = (text: string): { text: string; requests: ActionRequest[] } => extractBlocks(text, "git-action");
 
 // ----------------------------------------------------------------- commands
 
@@ -127,6 +112,7 @@ interface PushPlan {
 
 /** Where a push from this project would go and what it would send, or a sentence on why it cannot. */
 async function pushPlan(cwd: string): Promise<PushPlan | string> {
+  if ((await git(cwd, ["rev-parse", "--is-inside-work-tree"])).out !== "true") return "Thư mục của project không phải git repo.";
   const local = await git(cwd, ["symbolic-ref", "--short", "-q", "HEAD"]);
   if (!local.ok || !local.out) return "HEAD không nằm trên nhánh nào, nên không biết push nhánh nào.";
   const head = await git(cwd, ["rev-parse", "HEAD"]);

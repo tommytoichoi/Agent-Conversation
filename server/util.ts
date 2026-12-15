@@ -20,6 +20,29 @@ export function clip(text: string, max: number): string {
   return trimmed.length <= max ? trimmed : `${trimmed.slice(0, max).trimEnd()} […]`;
 }
 
+/** What an agent wrote in one request block, before anything about it has been checked. */
+export type BlockRequest = Record<string, unknown>;
+
+/**
+ * Takes the fenced blocks with this tag out of a reply (```tag … ```), each holding one JSON object.
+ * Returns the reply without them, and the objects in order. A block that is not a JSON object
+ * comes back empty, so it can be reported as not understood.
+ */
+export function extractBlocks(text: string, tag: string): { text: string; requests: BlockRequest[] } {
+  const requests: BlockRequest[] = [];
+  const rest = text.replace(new RegExp("```" + tag + "[ \\t]*\\r?\\n([\\s\\S]*?)```", "g"), (_, body: string) => {
+    let value: unknown;
+    try {
+      value = JSON.parse(body);
+    } catch {
+      // Left empty.
+    }
+    requests.push(value && typeof value === "object" && !Array.isArray(value) ? (value as BlockRequest) : {});
+    return "";
+  });
+  return { text: requests.length ? rest.replace(/\n{3,}/g, "\n\n").trim() : text, requests };
+}
+
 export function relTime(ts: number, now = Date.now()): string {
   const minutes = Math.round((now - ts) / 60_000);
   if (minutes < 1) return "vừa xong";

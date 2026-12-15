@@ -36,7 +36,7 @@ Agent chỉ nói khi bạn làm gì đó. Không có lượt nào tự phát sin
 
 ## Quyền
 
-Mỗi agent có bốn ô quyền ở trang Agents. Agent mới tạo chỉ bật hai ô đầu.
+Mỗi agent có bốn ô quyền về file và ba ô lệnh git ở trang Agents. Agent mới tạo chỉ bật hai ô đầu.
 
 | Ô | Agent làm được gì |
 |---|---|
@@ -44,12 +44,34 @@ Mỗi agent có bốn ô quyền ở trang Agents. Agent mới tạo chỉ bật
 | Tìm trong code | Tìm file theo tên và tìm chữ trong code (`Grep`, `Glob`) |
 | Xem tiến độ | Mỗi lượt nhận trạng thái git và phần cuối log các phiên Claude Code gần đây của project |
 | Sửa và tạo file | Sửa và tạo file (`Edit`, `Write`). Bật ô này thì ô Đọc file cũng bật |
+| Commit | Nhờ app `git add` rồi `git commit` các file nó nêu tên, hoặc mọi thay đổi nếu không nêu file |
+| Push | Nhờ app `git push` nhánh hiện tại. Lệnh chỉ chạy sau khi bạn bấm Push |
+| Revert | Nhờ app `git revert` một commit theo mã hash, tạo ra một commit đảo ngược |
 
 - Quyền áp dụng trên các project gắn với phòng: project của phòng đó, hoặc các project bạn chọn cho group. Nhắn riêng với một agent thì không có project nào, nên agent không đọc được gì. Tổng Quản không đụng tới file.
 - **Ngoại lệ theo project**: ở trang Agents, mỗi agent có thể được đặt quyền khác đi cho từng project (ví dụ được sửa ở project A, không được đọc ở project B). Chấm cam đánh dấu ô khác mặc định.
 - Group có nhiều project: agent chỉ được làm những gì nó được phép ở tất cả các project đó. Project nào agent không có quyền gì thì nằm ngoài tầm với của nó.
-- Quyền sửa chỉ có hiệu lực khi bạn hỏi thẳng agent đó: `@tên`, hoặc tin nhắn thường trong phòng project mà nó là người trả lời chính. Khi cả phòng nói lần lượt và khi Chốt, không agent nào sửa file.
-- Agent không ghi được ra ngoài thư mục project, và không ô nào cho chạy lệnh. Agent sửa code xong không tự chạy test hay build được.
+- Quyền sửa và ba quyền git chỉ có hiệu lực khi bạn hỏi thẳng agent đó: `@tên`, hoặc tin nhắn thường trong phòng project mà nó là người trả lời chính. Khi cả phòng nói lần lượt và khi Chốt, không agent nào sửa file hay chạy lệnh git.
+- Agent không ghi được ra ngoài thư mục project, và không tự chạy được lệnh nào. Agent sửa code xong không tự chạy test hay build được.
+- **Lệnh git do app chạy, không phải agent.** Agent chỉ ghi yêu cầu ở cuối câu trả lời; app kiểm tra quyền rồi chạy đúng ba lệnh cố định ở bảng trên. Kết quả hiện thành thẻ dưới tin nhắn: ĐÃ CHẠY, LỖI, CHỜ BẠN, ĐÃ BỎ hoặc KHÔNG CHẠY. Mỗi tin nhắn chạy tối đa 4 lệnh, và một lệnh lỗi thì các lệnh sau nó không chạy.
+- Commit và revert chạy ngay. Push hiện thẻ CHỜ BẠN kèm danh sách commit sẽ được đẩy, với hai nút Push và Bỏ. Nếu nhánh đã đổi từ lúc agent xin push thì app từ chối và bạn phải nhờ lại. App không bao giờ force push.
+- Không có pull, merge, reset, đổi nhánh hay bỏ thay đổi chưa commit. Revert bị xung đột thì app hủy revert đó và trả project về như trước.
+- Mỗi agent biết các agent khác trong phòng được làm gì. Tổng Quản biết quyền của mọi agent ở từng project và agent nào đang ở phòng nào, nên bạn có thể hỏi nó "việc này nhờ ai được".
+
+## Giao việc qua Tổng Quản
+
+Bạn có thể bảo Tổng Quản làm thay bước nhắn tin: "nhờ @super-dev commit file notes.md ở shop-api rồi push giúp tôi". Khi đó:
+
+1. Tổng Quản đăng yêu cầu vào phòng của project đó, dưới tên bạn, có ghi "giao qua Tổng Quản".
+2. Agent được nhờ trả lời một lượt ở phòng đó, với đúng các quyền nó có khi bạn hỏi thẳng (kể cả sửa file và lệnh git, nếu bạn đã bật).
+3. Câu trả lời hiện lại ngay dưới tin của Tổng Quản, kèm kết quả lệnh git. Push vẫn chờ bạn bấm, và bấm được ngay trên thẻ đó.
+
+Các giới hạn để việc này luôn nằm trong tay bạn:
+
+- Tổng Quản chỉ giao khi bạn bảo nó giao, và chỉ khi bạn hỏi thẳng nó. Bạn chỉ hỏi "ai làm được" thì nó trả lời chứ không giao.
+- Mỗi tin nhắn giao tối đa 3 việc. Agent nhận việc không giao tiếp được cho ai, nên một yêu cầu của bạn không bao giờ thành chuỗi agent gọi nhau.
+- Chỉ Tổng Quản giao việc được. Agent được nhờ phải đang ở trong phòng của project đó (hoặc một group có gắn project đó); chưa có thì thẻ ghi KHÔNG GIAO kèm lý do.
+- Phòng nhận việc đang bận thì việc được xếp sau, không cắt ngang. Bạn bấm Dừng ở phòng đó thì việc bị huỷ và thẻ ghi rõ là chưa được trả lời.
 - Tin nhắn có sửa file sẽ ghi dòng "ĐÃ SỬA: …" ở dưới. Xem lại thay đổi bằng `git diff` trong project.
 - Agent đang sửa file không biết bạn có đang mở Claude Code trên cùng project hay không. Tránh để cả hai sửa cùng một file.
 
@@ -104,6 +126,8 @@ Server chỉ nghe trên `127.0.0.1` và từ chối yêu cầu từ trang web kh
 | `server/prompts.ts` | Lời dặn cho agent theo quyền của lượt đó, agent mặc định |
 | `server/models.ts` | Danh sách model để chọn |
 | `server/projects.ts` | Tìm project, đọc log phiên và git |
+| `server/gitactions.ts` | Đọc yêu cầu git trong câu trả lời, kiểm tra quyền, chạy commit, push, revert |
+| `server/handoff.ts` | Đọc yêu cầu giao việc của Tổng Quản, kiểm tra agent và phòng nhận |
 | `server/agents.ts` | Danh sách agent và project, quyền theo project, chuyển dữ liệu cũ |
 | `server/store.ts` | Lưu cấu hình, phòng, tin nhắn |
 | `web/` | Giao diện, không cần build. Font nằm trong `web/fonts/` nên app không gọi ra ngoài |

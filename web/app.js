@@ -530,7 +530,9 @@ const chatTop = (room) => h("div", { class: "chat-top" }, chatHeader(room), memb
 
 function messageEl(message, live) {
   if (message.author === "user") {
-    return h("div", { class: "msg me" }, h("div", { class: "msg-body" }, h("div", { class: "msg-meta" }, clock(message.at)), h("div", { class: "bubble", html: inline(escapeHtml(message.text)) })));
+    // A request the admin had another agent pass on is theirs, and says who carried it.
+    const via = message.via && `${clock(message.at)} · giao qua ${agentById(message.via)?.name ?? "agent đã xoá"}`;
+    return h("div", { class: "msg me" }, h("div", { class: "msg-body" }, h("div", { class: "msg-meta" }, via || clock(message.at)), h("div", { class: "bubble", html: inline(escapeHtml(message.text)) })));
   }
   const agent = agentById(message.author);
   const meta = [h("span", { class: "who" }, agent?.name ?? "Agent đã xoá")];
@@ -548,6 +550,7 @@ function messageEl(message, live) {
   if (live && (message.activity || !message.text)) body.push(h("div", { class: "activity" }, h("span", { class: "pulse" }), message.activity || "Đang viết"));
   if (message.editedFiles?.length) body.push(h("div", { class: "edited", title: "Xem lại bằng git diff trong project" }, "ĐÃ SỬA: ", message.editedFiles.join(", ")));
   for (const action of message.actions ?? []) body.push(actionEl(message, action));
+  for (const handoff of message.handoffs ?? []) body.push(handoffEl(handoff));
   if (message.error) body.push(h("div", { class: "error" }, message.error));
   return h("div", { class: `msg${message.kind === "summary" ? " summary" : ""}`, "data-id": message.id }, avatar(agent), h("div", { class: "msg-body" }, body));
 }
@@ -580,6 +583,29 @@ function actionEl(message, action) {
         h("button", { class: "btn small primary", disabled: busy, onclick: decide(true) }, busy ? "Đang push…" : "Push"),
         h("button", { class: "btn small", disabled: busy, onclick: decide(false) }, "Bỏ"),
       ),
+  );
+}
+
+const HANDOFF_LABEL = { sent: "ĐÃ GIAO", answered: "ĐÃ TRẢ LỜI", failed: "LỖI", skipped: "KHÔNG GIAO" };
+
+/** Work passed to another agent: what was asked, and the answer once it is in, with any push still to confirm. */
+function handoffEl(handoff) {
+  const reply = handoff.reply;
+  // A push asked for in the answer is confirmed against the message it belongs to, in the other room.
+  const answer = reply && { id: reply.messageId, roomId: handoff.roomId };
+  const room = handoff.roomId && roomById(handoff.roomId);
+  return h(
+    "div",
+    { class: `gitact handoff ${handoff.status}`, "data-handoff": handoff.id },
+    h("div", { class: "ga-head" }, h("span", { class: "label" }, HANDOFF_LABEL[handoff.status] ?? handoff.status), h("span", { class: "ga-sum" }, handoff.summary)),
+    handoff.detail && h("div", { class: "ho-why" }, handoff.detail),
+    handoff.text && h("div", { class: "ho-ask" }, handoff.text),
+    handoff.status === "sent" && h("div", { class: "activity" }, h("span", { class: "pulse" }), "Đang chờ trả lời"),
+    reply?.text && h("div", { class: "ho-reply", html: markdown(reply.text) }),
+    reply?.editedFiles?.length && h("div", { class: "edited" }, "ĐÃ SỬA: ", reply.editedFiles.join(", ")),
+    ...(reply?.actions ?? []).map((action) => actionEl(answer, action)),
+    reply?.error && h("div", { class: "error" }, reply.error),
+    room && h("div", { class: "ga-actions" }, h("button", { class: "btn small", onclick: () => openRoom(room.id) }, "Mở phòng đó")),
   );
 }
 
@@ -1441,7 +1467,7 @@ function onEvent(event) {
       if (box) box.scrollTop = box.scrollHeight;
     }
   } else if (event.type === "message_update") {
-    // A push the admin answered: the message now carries what happened.
+    // A push the admin answered, or passed-on work that got its answer: the message now carries what happened.
     const list = state.messages.get(event.roomId);
     const index = list?.findIndex((message) => message.id === event.message.id) ?? -1;
     if (index >= 0) list[index] = event.message;
