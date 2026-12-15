@@ -838,6 +838,76 @@ input[type="checkbox"] {
   overflow-wrap: anywhere;
 }
 
+/* A git command the app ran, or holds, for the agent. */
+.gitact {
+  margin-top: 8px;
+  padding: 2px 0 2px 10px;
+  border-left: 3px solid var(--on);
+  max-width: 100%;
+}
+
+.gitact.failed,
+.gitact.skipped {
+  border-left-color: var(--warn);
+}
+
+.gitact.declined {
+  border-left-color: var(--line);
+}
+
+.ga-head {
+  display: flex;
+  align-items: baseline;
+  flex-wrap: wrap;
+  gap: 2px 10px;
+}
+
+.ga-head .label {
+  flex: none;
+  color: var(--warn);
+}
+
+.gitact.declined .label {
+  color: var(--ink3);
+}
+
+.ga-sum {
+  font: 12.5px/1.6 var(--mono);
+  overflow-wrap: anywhere;
+}
+
+.ga-detail {
+  margin: 6px 0 0;
+  max-height: 200px;
+  overflow: auto;
+  border-radius: var(--r-s);
+  background: var(--surface);
+  box-shadow: var(--shadow);
+  padding: 8px 10px;
+  font: 12px/1.6 var(--mono);
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+}
+
+/* A push stays a question until the admin answers it, so it gets the outline of something to press. */
+.gitact.waiting {
+  border: 2px solid var(--line-strong);
+  border-radius: var(--r-m);
+  padding: 10px 12px;
+  background: var(--surface);
+}
+
+.gitact.waiting .ga-detail {
+  background: var(--bg);
+  box-shadow: none;
+}
+
+.ga-actions {
+  display: flex;
+  gap: 8px;
+  margin-top: 10px;
+}
+
 .error {
   margin-top: 8px;
   padding: 8px 12px;
@@ -1134,6 +1204,21 @@ input[type="text"].tagline-input:focus {
   gap: var(--gap);
 }
 
+.tiles.three {
+  grid-template-columns: repeat(3, minmax(0, 1fr));
+}
+
+.tiles-label {
+  display: grid;
+  gap: 2px;
+  margin: 22px 0 10px;
+}
+
+.tiles-label .note {
+  color: var(--ink2);
+  font-size: 13px;
+}
+
 /* A permission: a card you flip like a switch on a panel. */
 .tile {
   display: grid;
@@ -1334,6 +1419,331 @@ input[type="text"].tagline-input:focus {
   font: 11px/1.4 var(--mono);
 }
 
+/* ----------------------------------------------------------------- board */
+
+.board {
+  flex: 1;
+  min-height: 0;
+  overflow: auto;
+  padding: 0 var(--pad) 48px;
+}
+
+.board-top {
+  position: sticky;
+  top: 0;
+  z-index: 2;
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 10px 12px;
+  margin: 0 calc(-1 * var(--pad)) 18px;
+  padding: 12px var(--pad);
+  border-bottom: 1px solid var(--line);
+  background: var(--bg);
+}
+
+.board-title {
+  flex: 1;
+  min-width: 220px;
+}
+
+.board-title h2 {
+  margin: 0;
+  font: 700 18px/1.25 var(--font);
+  letter-spacing: -0.01em;
+}
+
+.board-title .sub {
+  color: var(--ink3);
+  font: 12px/1.5 var(--mono);
+}
+
+.board-top .seg.mini button {
+  padding: 3px 14px;
+}
+
+/* One list, one line a project. A project opens in place when it is pressed. */
+.blist {
+  max-width: 1040px;
+  overflow: hidden;
+}
+
+.board-empty {
+  margin-top: 14vh;
+  color: var(--ink2);
+  text-align: center;
+}
+
+.bcard {
+  min-width: 0;
+  border-bottom: 1px solid var(--line);
+}
+
+.bcard:last-child {
+  border-bottom: 0;
+}
+
+.bcard.dim .brow {
+  opacity: 0.6;
+}
+
+/* The same columns on every line, so branches and counts read down the list. */
+.brow {
+  width: 100%;
+  display: grid;
+  grid-template-columns: 32px minmax(0, 1fr) minmax(0, 170px) 236px 128px 14px;
+  align-items: center;
+  gap: 14px;
+  border: 0;
+  background: none;
+  padding: 10px 16px;
+  text-align: left;
+  transition: background 0.12s ease-out;
+}
+
+.brow:hover {
+  background: color-mix(in srgb, var(--ink) 5%, transparent);
+}
+
+.bcard.open .brow {
+  background: var(--surface2);
+}
+
+.bname {
+  font: 600 15px/1.35 var(--font);
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.bbranch {
+  color: var(--ink2);
+  font: 12px/1.4 var(--mono);
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.bflags {
+  display: flex;
+  gap: 6px;
+  min-width: 0;
+  overflow: hidden;
+}
+
+.brow .bwhen,
+.brow .blive {
+  justify-self: end;
+}
+
+.bchev {
+  color: var(--ink3);
+  font-size: 18px;
+  line-height: 1;
+  transition: transform 0.12s ease-out;
+}
+
+.brow[aria-expanded="true"] .bchev {
+  transform: rotate(90deg);
+}
+
+.bbody {
+  padding: 4px 16px 18px 62px;
+}
+
+.bbody-top {
+  display: flex;
+  align-items: center;
+  gap: 12px;
+  margin-top: 10px;
+}
+
+.bbody-top .bpath {
+  flex: 1;
+  min-width: 0;
+}
+
+/* A path too long for its line is cut at the front: its end is what tells one project from another. */
+.bpath {
+  color: var(--ink3);
+  font: 11px/1.5 var(--mono);
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  direction: rtl;
+  text-align: left;
+}
+
+.bwhen,
+.blive {
+  flex: none;
+  font: 12px/1.4 var(--mono);
+  color: var(--ink3);
+}
+
+.blive {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  color: var(--warn);
+}
+
+/* Four readouts in a row, like gauges on a panel. */
+.stats {
+  display: grid;
+  grid-template-columns: minmax(0, 1.3fr) minmax(0, 1fr) minmax(0, 1fr) minmax(0, 1.5fr);
+  gap: 1px;
+  margin-top: 14px;
+  border: 2px solid var(--line-strong);
+  border-radius: var(--r-s);
+  overflow: hidden;
+  background: var(--line);
+}
+
+.stat {
+  min-width: 0;
+  padding: 8px 10px 9px;
+  background: var(--surface);
+}
+
+.stat .label {
+  display: block;
+  font-size: 10px;
+}
+
+.stat b,
+.stat small {
+  display: block;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.stat b {
+  font: 600 15px/1.35 var(--font);
+}
+
+.stat small {
+  color: var(--ink3);
+  font-size: 11.5px;
+}
+
+.stat.dim b {
+  color: var(--ink3);
+  font-weight: 500;
+}
+
+.stat.warn {
+  background: color-mix(in srgb, var(--on) 11%, var(--surface));
+}
+
+.stat.warn b {
+  color: var(--warn);
+}
+
+.bnote {
+  margin-top: 12px;
+  color: var(--ink2);
+  font-size: 13px;
+}
+
+.bcard details > summary {
+  list-style: none;
+  cursor: pointer;
+}
+
+.bcard details > summary::-webkit-details-marker {
+  display: none;
+}
+
+/* The list of files not yet committed. */
+.bbody > details {
+  margin-top: 10px;
+}
+
+.bbody > details > summary {
+  display: inline-block;
+  color: var(--ink2);
+  font-size: 13px;
+  text-decoration: underline;
+  text-underline-offset: 3px;
+}
+
+.bbody > details > summary:hover {
+  color: var(--ink);
+}
+
+.bfiles {
+  margin: 8px 0 0;
+  max-height: 240px;
+  overflow: auto;
+  border-radius: var(--r-s);
+  background: var(--bg);
+  padding: 10px 12px;
+  font: 12px/1.6 var(--mono);
+  white-space: pre;
+}
+
+.bsession {
+  margin-top: 14px;
+  padding-top: 12px;
+  border-top: 1px solid var(--line);
+}
+
+.btitle {
+  margin-top: 2px;
+  font-weight: 600;
+}
+
+.said {
+  margin-top: 10px;
+}
+
+.said .label {
+  font-size: 10px;
+}
+
+/* Folded, a message shows its first two lines; the whole of it is one click away. */
+.said summary {
+  border-radius: 6px;
+  color: var(--ink2);
+  font-size: 13.5px;
+  overflow-wrap: anywhere;
+}
+
+.said summary:hover {
+  color: var(--ink);
+}
+
+.said .when-closed {
+  display: -webkit-box;
+  -webkit-box-orient: vertical;
+  -webkit-line-clamp: 2;
+  overflow: hidden;
+}
+
+.said .when-open,
+.said details[open] .when-closed {
+  display: none;
+}
+
+.said details[open] .when-open {
+  display: inline;
+  font-size: 12.5px;
+  text-decoration: underline;
+  text-underline-offset: 3px;
+}
+
+.said .full {
+  display: block;
+  margin-top: 6px;
+  max-height: 360px;
+  overflow: auto;
+  background: var(--bg);
+  box-shadow: none;
+  font-size: 13.5px;
+}
+
 /* ----------------------------------------------------------------- modal */
 
 .scrim {
@@ -1458,6 +1868,14 @@ input[type="text"].tagline-input:focus {
     grid-auto-flow: row;
     grid-template-columns: repeat(3, minmax(0, 1fr));
   }
+
+  .brow {
+    grid-template-columns: 32px minmax(0, 1fr) 236px 128px 14px;
+  }
+
+  .bbranch {
+    display: none;
+  }
 }
 
 @media (max-width: 760px) {
@@ -1488,8 +1906,27 @@ input[type="text"].tagline-input:focus {
     overflow: visible;
   }
 
-  .tiles {
+  .tiles,
+  .tiles.three {
     grid-template-columns: minmax(0, 1fr);
+  }
+
+  .stats {
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+  }
+
+  .brow {
+    grid-template-columns: 32px minmax(0, 1fr) auto 14px;
+  }
+
+  .bbranch,
+  .brow .bwhen,
+  .brow .blive {
+    display: none;
+  }
+
+  .bbody {
+    padding-left: 16px;
   }
 }
 

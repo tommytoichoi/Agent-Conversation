@@ -278,8 +278,10 @@ function renderSession(digest: SessionDigest, session: SessionFile, budget: numb
 
 function git(cwd: string, args: string[]): Promise<string | undefined> {
   return new Promise((resolve) => {
-    execFile("git", ["-C", cwd, ...args], { timeout: 6000, windowsHide: true, maxBuffer: 4_000_000 }, (error, stdout) => {
-      resolve(error ? undefined : stdout.trim());
+    // These run in the background while the admin may be using git there: never take the index lock.
+    execFile("git", ["--no-optional-locks", "-C", cwd, ...args], { timeout: 6000, windowsHide: true, maxBuffer: 4_000_000 }, (error, stdout) => {
+      // Leading spaces are kept: in a status line they are part of the two-letter state.
+      resolve(error ? undefined : stdout.trimEnd());
     });
   });
 }
@@ -287,28 +289,48 @@ function git(cwd: string, args: string[]): Promise<string | undefined> {
 interface GitInfo {
   branch?: string;
   lastCommitAt?: number;
+  lastSubject?: string;
+  /** Commits not yet on the branch's upstream. Unknown when the branch has no upstream. */
+  ahead?: number;
   commits: string[];
   changes: string[];
 }
 
 const gitCache = new Map<string, { at: number; info: GitInfo | undefined }>();
 
+/** Reads the "## main...origin/main [ahead 2]" line that opens `git status --porcelain --branch`. */
+function parseHead(line: string): Pick<GitInfo, "branch" | "ahead"> {
+  const text = line.replace(/^## /, "");
+  const unborn = /^(?:No commits yet on|Initial commit on) (.+)$/.exec(text);
+  if (unborn) return { branch: unborn[1] };
+  if (text.startsWith("HEAD (no branch)")) return {};
+  // A branch name cannot hold "..", so the first "..." is where the upstream's name starts.
+  const split = text.indexOf("...");
+  if (split < 0) return { branch: text || undefined };
+  const tracking = /\[([^\]]*)\]$/.exec(text)?.[1] ?? "";
+  if (tracking === "gone") return { branch: text.slice(0, split) };
+  return { branch: text.slice(0, split), ahead: Number(/ahead (\d+)/.exec(tracking)?.[1] ?? 0) };
+}
+
 async function gitInfo(projectPath: string): Promise<GitInfo | undefined> {
   const cached = gitCache.get(projectPath);
   if (cached && Date.now() - cached.at < 15_000) return cached.info;
+  // Starting git is the slow part, half a second each time on Windows, so everything comes from two runs.
+  const [status, log] = await Promise.all([
+    git(projectPath, ["status", "--porcelain", "--branch"]),
+    git(projectPath, ["log", "-12", "--date=format:%Y-%m-%d %H:%M", "--pretty=format:%ct%x1f%s%x1f%h | %ad | %an | %s"]),
+  ]);
   let info: GitInfo | undefined;
-  if ((await git(projectPath, ["rev-parse", "--is-inside-work-tree"])) === "true") {
-    const [branch, log, status, lastCommit] = await Promise.all([
-      git(projectPath, ["branch", "--show-current"]),
-      git(projectPath, ["log", "-12", "--date=format:%Y-%m-%d %H:%M", "--pretty=format:%h | %ad | %an | %s"]),
-      git(projectPath, ["status", "--short"]),
-      git(projectPath, ["log", "-1", "--format=%ct"]),
-    ]);
+  // No answer from status: not a work tree, or git is not installed.
+  if (status !== undefined) {
+    const [head = "", ...changes] = status.split("\n");
+    const commits = log ? log.split("\n").map((line) => line.split("\x1f")) : [];
     info = {
-      branch: branch || undefined,
-      lastCommitAt: lastCommit ? Number(lastCommit) * 1000 : undefined,
-      commits: log ? log.split("\n") : [],
-      changes: status ? status.split("\n") : [],
+      ...parseHead(head),
+      lastCommitAt: commits[0] ? Number(commits[0][0]) * 1000 : undefined,
+      lastSubject: commits[0]?.[1] || undefined,
+      commits: commits.map((fields) => fields[2] ?? ""),
+      changes: changes.filter(Boolean),
     };
   }
   gitCache.set(projectPath, { at: Date.now(), info });
@@ -349,6 +371,16 @@ export async function projectSnapshot(project: ProjectInfo): Promise<string> {
   return lines.join("\n");
 }
 
+/** Only the git state of a project, for an agent that may ask for git commands there but gets no session log. */
+export async function gitSnapshot(project: ProjectInfo): Promise<string> {
+  return [`Project: ${project.name}`, `Path: ${project.projectPath}`, `Git state read: ${localStamp(Date.now())}`, ...renderGit(await gitInfo(project.projectPath), 12, 60)].join("\n");
+}
+
+/** Forgets what was read about a project's git state, after a command changed it. */
+export function forgetGit(projectPath: string): void {
+  gitCache.delete(projectPath);
+}
+
 /** A short status line-up of every project, for the agent that answers across all of them. */
 export async function overviewSnapshot(projects: Array<ProjectInfo & { name: string }>): Promise<string> {
   const shown = projects.slice(0, 14);
@@ -371,4 +403,70 @@ export async function overviewSnapshot(projects: Array<ProjectInfo & { name: str
   );
   const header = [`Snapshot taken: ${localStamp(Date.now())}`, `Projects shown: ${shown.length} of ${projects.length}, most recently active first.`];
   return [...header, "", ...blocks].join("\n\n");
+}
+
+// ---------------------------------------------------------------------- board
+
+interface Said {
+  text: string;
+  at: number;
+}
+
+/** One project's state as the board shows it: read from git and the session log, no agent involved. */
+export interface ProjectStatus {
+  id: string;
+  lastActivity: number;
+  missing: boolean;
+  /** Absent when the folder is gone or is not a git repository. */
+  git?: { branch?: string; lastCommitAt?: number; lastCommit?: string; ahead?: number; changeCount: number; changes: string[] };
+  /** The latest session a person drove. */
+  session?: { title?: string; at: number; lastAsk?: Said; lastReply?: Said };
+}
+
+/** A slash command on its own says nothing about what the admin was after. */
+const BARE_COMMAND = /^\/[\w:.-]+$/;
+
+async function projectStatus(project: ProjectInfo): Promise<ProjectStatus> {
+  const status: ProjectStatus = { id: project.id, lastActivity: project.lastActivity, missing: project.missing };
+  try {
+    const info = project.missing ? undefined : await gitInfo(project.projectPath);
+    if (info) {
+      status.git = {
+        branch: info.branch,
+        lastCommitAt: info.lastCommitAt,
+        lastCommit: info.lastSubject && clip(info.lastSubject, 160),
+        ahead: info.ahead,
+        changeCount: info.changes.length,
+        changes: info.changes.slice(0, 40),
+      };
+    }
+    const session = pickSessions(project, 1)[0];
+    if (session) {
+      const digest = await sessionDigest(session, project.projectPath);
+      const said = (entry: Entry | undefined, max: number): Said | undefined => entry && { text: clip(entry.text, max), at: entry.at };
+      status.session = {
+        title: digest.title,
+        at: session.mtime,
+        lastAsk: said(digest.entries.findLast((entry) => entry.role === "user" && !BARE_COMMAND.test(entry.text)), 500),
+        lastReply: said(digest.entries.findLast((entry) => entry.role === "assistant"), 900),
+      };
+    }
+  } catch {
+    // A session file that went away mid-read: show what was gathered so far.
+  }
+  return status;
+}
+
+/** The status of each project given, a few at a time so a long list does not start dozens of git processes at once. */
+export async function boardStatus(projects: ProjectInfo[]): Promise<ProjectStatus[]> {
+  const out = new Array<ProjectStatus>(projects.length);
+  let next = 0;
+  const worker = async (): Promise<void> => {
+    while (next < projects.length) {
+      const index = next++;
+      out[index] = await projectStatus(projects[index]!);
+    }
+  };
+  await Promise.all(Array.from({ length: Math.min(4, projects.length) }, worker));
+  return out;
 }

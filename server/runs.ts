@@ -9,10 +9,11 @@ import { EventEmitter } from "node:events";
 import path from "node:path";
 import { getAgent, getConfig, getProjectInfo, listAgents, listProjects, permsIn } from "./agents.ts";
 import { runClaudeTurn } from "./claude.ts";
-import { overviewSnapshot, projectSnapshot } from "./projects.ts";
-import { type Scope, systemPrompt, turnPrompt } from "./prompts.ts";
-import { appendMessage, getRoom, listMessages, SANDBOX_DIR } from "./store.ts";
-import type { Agent, Message, Perm, Project, Room, TurnSpec } from "./types.ts";
+import { extractActions, performActions, runPush } from "./gitactions.ts";
+import { gitSnapshot, overviewSnapshot, projectSnapshot } from "./projects.ts";
+import { type Scope, systemPrompt, type Team, turnPrompt } from "./prompts.ts";
+import { appendMessage, getRoom, listMessages, listRooms, SANDBOX_DIR, saveMessages } from "./store.ts";
+import { GIT_PERMS, type Agent, type GitAction, type Message, type Perm, type Project, type Room, type TurnSpec } from "./types.ts";
 import { newId } from "./util.ts";
 
 export const MAX_ROUNDS = 5;
@@ -179,6 +180,11 @@ async function snapshotFor(agent: Agent, scope: Scope): Promise<string | undefin
     const info = getProjectInfo(project.id);
     if (info) snapshots.push(await projectSnapshot({ ...info, name: project.name }));
   }
+  // An agent that may ask for git commands needs to see what there is to commit, even without the session log.
+  for (const { project } of scope.git) {
+    const info = scope.progress.includes(project) ? undefined : getProjectInfo(project.id);
+    if (info) snapshots.push(await gitSnapshot({ ...info, name: project.name }));
+  }
   return snapshots.length ? snapshots.join("\n\n==========\n\n") : undefined;
 }
 
@@ -193,23 +199,66 @@ const FILE_PERMS: Perm[] = ["read", "search", "edit"];
  * gets only what it is allowed in every one of them.
  *
  * Changing files counts only when the admin addressed the agent directly: in an open round
- * every member speaks, and they would all be changing files at once.
+ * every member speaks, and they would all be changing files at once. The same goes for asking
+ * the app to run git. Git rights are kept per project, because the app runs those commands
+ * itself and knows which project each one is for.
  */
 function scopeFor(agent: Agent, room: Room, turn: TurnSpec): Scope {
   const attached = projectsOf(room);
-  if (agent.kind === "overview") return { room: attached, files: [], perms: [], progress: [], editHeld: false };
+  if (agent.kind === "overview") return { room: attached, files: [], perms: [], progress: [], editHeld: false, git: [], gitHeld: false };
   const each = attached.map((project) => ({ project, perms: permsIn(agent, project) }));
   const reachable = each.filter(({ project, perms }) => !project.missing && FILE_PERMS.some((perm) => perms.includes(perm)));
   const shared = FILE_PERMS.filter((perm) => reachable.length > 0 && reachable.every(({ perms }) => perms.includes(perm)));
   const direct = turn.mode === "reply" || turn.mode === "mention";
   const editHeld = shared.includes("edit") && !direct;
+  const git = each.map(({ project, perms }) => ({ project, perms: perms.filter((perm) => GIT_PERMS.includes(perm)) })).filter(({ project, perms }) => perms.length > 0 && !project.missing);
   return {
     room: attached,
     files: shared.length ? reachable.map(({ project }) => project) : [],
     perms: editHeld ? shared.filter((perm) => perm !== "edit") : shared,
     progress: each.filter(({ perms }) => perms.includes("progress")).map(({ project }) => project),
     editHeld,
+    git: direct ? git : [],
+    gitHeld: !direct && git.length > 0,
   };
+}
+
+const CAN: Record<Perm, string> = {
+  read: "open files",
+  search: "search the code",
+  progress: "see the project's status and session log",
+  edit: "change files",
+  commit: "git commit",
+  push: "git push",
+  revert: "git revert",
+};
+
+const abilities = (perms: Perm[]): string => (perms.length ? perms.map((perm) => CAN[perm]).join(", ") : "nothing with files or git");
+
+/** Who can do what, in words: the other members' rights in this room, and for the overview agent a directory of every agent. */
+function teamFor(agent: Agent, room: Room, members: Agent[]): Team {
+  const attached = projectsOf(room);
+  const rights = new Map<string, string>();
+  for (const member of members) {
+    if (member.id === agent.id || member.kind === "overview" || !attached.length) continue;
+    rights.set(member.id, attached.length === 1 ? abilities(permsIn(member, attached[0]!)) : attached.map((project) => `in "${project.name}": ${abilities(permsIn(member, project))}`).join("; "));
+  }
+  if (agent.kind !== "overview") return { rights };
+
+  const projects = listProjects().filter((project) => !project.hidden);
+  const rooms = listRooms();
+  const lines = listAgents()
+    .filter((each) => each.kind === "role" && !each.hidden)
+    .map((each) => {
+      let line = `- @${each.handle} (${each.name}, ${each.tagline}). In any project: ${abilities(each.perms)}.`;
+      const differs = projects.filter((project) => project.exceptions[each.id]);
+      if (differs.length) line += ` Different in ${differs.map((project) => `"${project.name}": ${abilities(permsIn(each, project))}`).join("; ")}.`;
+      const sits = rooms.filter((other) => other.kind !== "dm" && other.memberIds.includes(each.id));
+      const named = sits.map((other) => (other.kind === "project" ? `the room of project "${projects.find((project) => project.id === other.id)?.name ?? other.name}"` : `the group "${other.name}"`));
+      line += named.length ? ` Is in ${named.join(", ")}.` : ` Is in no room yet; ${getConfig().userName} can add it to a project's room.`;
+      return line;
+    });
+  return { rights, directory: lines.join("\n") || "(no agents set up yet)" };
 }
 
 /** A changed file as the admin would name it: relative to its project, with the project named when several are in reach. */
@@ -254,7 +303,7 @@ async function takeTurn(room: Room, turn: TurnSpec, run: RoomRun): Promise<void>
     const scope = scopeFor(agent, room, turn);
     const dirs = scope.files.map((project) => project.projectPath);
     const result = await runClaudeTurn({
-      systemPrompt: systemPrompt(agent, room, members, userName, scope),
+      systemPrompt: systemPrompt(agent, room, members, userName, scope, teamFor(agent, room, members)),
       prompt: turnPrompt({
         agent,
         room,
@@ -294,6 +343,14 @@ async function takeTurn(room: Room, turn: TurnSpec, run: RoomRun): Promise<void>
       stopped: result.aborted || undefined,
       editedFiles: result.editedFiles.length ? result.editedFiles.map((file) => displayPath(file, scope.files)) : undefined,
     };
+    // A reply that was cut short or failed asks for nothing.
+    const asked = result.aborted || result.error ? { text: message.text, requests: [] } : extractActions(message.text);
+    if (asked.requests.length) {
+      live.activity = "Đang chạy lệnh git";
+      emit("turn", { live });
+      message.text = asked.text;
+      message.actions = await performActions(asked.requests, scope.room, scope.git, scope.gitHeld);
+    }
   } catch (error) {
     message = { id: messageId, roomId: room.id, author: agent.id, text: "", at: Date.now(), error: (error as Error).message };
   } finally {
@@ -307,9 +364,39 @@ async function takeTurn(room: Room, turn: TurnSpec, run: RoomRun): Promise<void>
   if (turn.mode === "conclude") message.kind = "summary";
   run.live = undefined;
   // A turn stopped before it said or changed anything leaves no trace.
-  const keep = Boolean(message.text.trim() || message.error || message.editedFiles);
+  const keep = Boolean(message.text.trim() || message.error || message.editedFiles || message.actions);
   if (keep && getRoom(room.id)) appendMessage(message);
   emit("turn_end", { roomId: room.id, messageId, message: keep ? message : undefined });
   // A failure (out of quota, claude missing) would repeat for everyone still waiting to speak.
   if (message.error) run.queue = [];
+}
+
+const deciding = new Set<string>();
+
+/**
+ * The admin's answer to a push an agent asked for. Yes runs it; no closes it.
+ * Returns a sentence when there is nothing to answer.
+ */
+export async function decideAction(room: Room, messageId: string, actionId: string, approve: boolean): Promise<string | undefined> {
+  const message = listMessages(room.id).find((each) => each.id === messageId);
+  const action: GitAction | undefined = message?.actions?.find((each) => each.id === actionId);
+  if (!message || !action) return "Không tìm thấy lệnh này.";
+  if (action.status !== "waiting" || deciding.has(action.id)) return "Lệnh này đã được xử lý rồi.";
+  deciding.add(action.id);
+  try {
+    if (!approve) {
+      Object.assign(action, { status: "declined", detail: undefined });
+    } else {
+      const project = listProjects().find((each) => each.id === action.projectId);
+      const outcome = project && !project.missing ? await runPush(project, action) : { status: "failed" as const, summary: "git push không chạy được", detail: "Project này không còn trên máy." };
+      // In a room with several projects each line starts with the project's name; keep it.
+      const lead = project && action.summary.startsWith(`${project.name}: `) ? `${project.name}: ` : "";
+      Object.assign(action, outcome, { summary: lead + outcome.summary });
+    }
+    saveMessages(room.id);
+    emit("message_update", { roomId: room.id, message });
+  } finally {
+    deciding.delete(action.id);
+  }
+  return undefined;
 }

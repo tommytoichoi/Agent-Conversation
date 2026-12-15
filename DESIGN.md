@@ -182,6 +182,9 @@ Chỉ chuyển trạng thái: núm công tắc trượt, viền và nền đổi
 - **Hàng chọn một** (`.seg`): các lựa chọn liền nhau trong một khung viền mực; cái đang chọn nền vàng. Dùng cho model và cho sáng/tối.
 - **Chip quyền theo project** (`.pchip`): bốn quyền thu nhỏ trên một dòng cho từng project; chấm cam ở góc nghĩa là khác mặc định của agent.
 - **Bong bóng** (`.bubble`): của agent thì trắng, góc trên trái nhọn; của bạn thì vàng, canh phải, góc trên phải nhọn.
+- **Dòng project trên bảng tiến độ** (`.bcard`, `.brow`): cả bảng là một danh sách, mỗi project một dòng với các cột thẳng hàng (tên và phiên gần nhất, nhánh, chip việc còn dang dở, lần cuối hoạt động). Bấm vào dòng thì nó mở ra tại chỗ, nền dòng ngả vàng nhạt: đường dẫn (dài thì cắt phía trước, giữ phần cuối), một hàng **ô số liệu** (`.stats`), rồi phiên Claude Code gần nhất. Mặc định mọi dòng đều gập, để bảng nhìn gọn.
+- **Ô số liệu** (`.stat`): nhãn mono in hoa ở trên, giá trị đậm ở dưới, các ô liền nhau trong một khung viền mực như đồng hồ trên bảng điện. Giá trị bằng không thì chữ nhạt; còn việc dang dở (file chưa commit, commit chưa push) thì ô ngả cam.
+- **Đoạn mở ra được**: câu hỏi, câu trả lời và danh sách file trong phần chi tiết chỉ hiện hai dòng đầu hoặc một dòng mời; bấm vào thì mở ra tại chỗ, không mở hộp thoại.
 - **Chữ sửa tại chỗ** (`.title-input`): trông như chữ thường, rê chuột thì hiện viền, bấm vào thì thành ô nhập.
 
 ## Do's and Don'ts

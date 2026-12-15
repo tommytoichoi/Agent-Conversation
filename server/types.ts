@@ -6,11 +6,36 @@ export type AgentKind = "role" | "overview";
  *
  * read: open files. search: find files and text. progress: receive the project's git state
  * and recent Claude Code session log each turn. edit: change and create files, and only on
- * turns where the admin addresses the agent directly. Nothing here runs commands.
+ * turns where the admin addresses the agent directly.
+ *
+ * commit, push, revert: ask the app to run that one git command, again only when addressed
+ * directly. The agent never runs anything itself: the app builds and runs the command, and a
+ * push waits for the admin to confirm it.
  */
-export type Perm = "read" | "search" | "progress" | "edit";
+export type Perm = "read" | "search" | "progress" | "edit" | "commit" | "push" | "revert";
 
-export const PERMS: readonly Perm[] = ["read", "search", "progress", "edit"];
+export const PERMS: readonly Perm[] = ["read", "search", "progress", "edit", "commit", "push", "revert"];
+
+/** The permissions that are a git command the app runs on the agent's request. */
+export const GIT_PERMS: readonly Perm[] = ["commit", "push", "revert"];
+
+/** A git command an agent asked for at the end of a message, and what became of it. */
+export interface GitAction {
+  id: string;
+  do: "commit" | "push" | "revert";
+  projectId: string;
+  /**
+   * done: it ran. failed: git refused. waiting: a push the admin has not confirmed yet.
+   * declined: the admin said no. skipped: not run (no right to it, or an earlier command failed).
+   */
+  status: "done" | "failed" | "waiting" | "declined" | "skipped";
+  /** One line for the admin: what will run, or what happened. */
+  summary: string;
+  /** What git printed, the commits a push would send, or why the command was not run. */
+  detail?: string;
+  /** For a waiting push: the commit the branch was at when it was asked for. */
+  head?: string;
+}
 
 export interface Agent {
   id: string;
@@ -96,6 +121,8 @@ export interface Message {
   stopped?: boolean;
   /** Files the agent changed during this turn. */
   editedFiles?: string[];
+  /** Git commands the agent asked the app to run with this message. */
+  actions?: GitAction[];
 }
 
 export type TurnMode = "reply" | "debate" | "mention" | "conclude";

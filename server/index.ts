@@ -5,7 +5,8 @@ import path from "node:path";
 import { cleanPerms, getConfig, getProject, listAgents, listProjects, REPORTER_ID } from "./agents.ts";
 import { findClaude } from "./claude.ts";
 import { MODELS } from "./models.ts";
-import { bus, concludeRoom, continueRoom, isRunning, liveTurns, MAX_ROUNDS, postUserMessage, stopRoom } from "./runs.ts";
+import { boardStatus, discoverProjects } from "./projects.ts";
+import { bus, concludeRoom, continueRoom, decideAction, isRunning, liveTurns, MAX_ROUNDS, postUserMessage, stopRoom } from "./runs.ts";
 import { addRoom, clearMessages, deleteRoom, getRoom, initStore, listMessages, listRooms, ROOT, saveConfig, saveRooms } from "./store.ts";
 import { PERMS, type Agent, type Perm, type Room } from "./types.ts";
 import { clip, colorFor, newId } from "./util.ts";
@@ -116,6 +117,16 @@ async function api(req: http.IncomingMessage, res: http.ServerResponse, url: URL
   const [head, id, tail] = parts;
 
   if (head === "state" && method === "GET") return state(url.searchParams.has("rescan"));
+
+  if (head === "board" && method === "GET") {
+    // Straight from git and the session logs: looking at the board never runs an agent.
+    const wanted = new Set(
+      listProjects(true)
+        .filter((project) => !project.hidden || url.searchParams.has("hidden"))
+        .map((project) => project.id),
+    );
+    return { at: Date.now(), projects: await boardStatus(discoverProjects().filter((info) => wanted.has(info.id))) };
+  }
 
   if (head === "config" && method === "PATCH") {
     const body = await readBody(req);
@@ -250,6 +261,13 @@ async function api(req: http.IncomingMessage, res: http.ServerResponse, url: URL
     if (tail === "conclude" && method === "POST") {
       const body = await readBody(req);
       return { agentId: concludeRoom(room, text(body.agentId, 40) || undefined) };
+    }
+    if (tail === "actions" && method === "POST") {
+      // The admin's yes or no to a push an agent asked for.
+      const body = await readBody(req);
+      const problem = await decideAction(room, text(body.messageId, 40), text(body.actionId, 40), body.approve === true);
+      if (problem) fail(409, problem);
+      return { ok: true };
     }
     if (tail === "stop" && method === "POST") {
       stopRoom(room.id);

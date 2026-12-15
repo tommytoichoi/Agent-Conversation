@@ -14,6 +14,11 @@ Mở http://127.0.0.1:4317. Không cần `npm install` để chạy; lệnh đó
 
 ## Có gì
 
+- **Bảng tiến độ**: mọi project trên một màn hình, đọc thẳng từ git và nhật ký Claude Code nên hiện ngay và không tốn lượt agent nào.
+  - Mỗi project một dòng: tên, phiên Claude Code gần nhất, nhánh, còn bao nhiêu file chưa commit và commit chưa push, lần cuối hoạt động.
+  - Bấm vào một project để mở chi tiết ngay tại chỗ: commit cuối, câu cuối bạn hỏi Claude Code ở đó và câu cuối Claude báo lại. Bấm vào câu để xem cả tin, bấm **Xem … file chưa commit** để xem danh sách file. **Thu gọn hết** để gập lại.
+  - **Còn dang dở** lọc ra project còn file chưa commit hoặc commit chưa push. Chấm cam **Đang hoạt động** nghĩa là nhật ký Claude Code của project vừa được ghi trong 2 phút qua.
+  - Bảng tự đọc lại mỗi phút khi đang mở. **Làm mới** để đọc lại ngay, **Mở phòng** để sang phòng chat của project.
 - **Tổng Quản**: trả lời nhanh tình hình tất cả project.
 - **Phòng project**: tự tạo từ `~/.claude/projects/`, mỗi project một phòng. Project không có model hay quyền riêng; nó chỉ có tên, ghi chú cho agent, và danh sách agent bạn đưa vào.
   - Agent **Tiến Độ** có sẵn trong mỗi phòng. Bấm **+ Thêm agent** để đưa agent khác vào, bấm vào thẻ một agent để bỏ nó ra hoặc đặt nó làm người trả lời chính.

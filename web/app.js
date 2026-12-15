@@ -8,7 +8,7 @@ const state = {
   projects: [],
   rooms: [],
   maxRounds: 5,
-  view: "room", // "room" or "agents"
+  view: "room", // "room", "agents" or "board"
   roomId: null,
   agentId: null, // the agent open on the Agents page
   messages: new Map(), // roomId -> Message[]
@@ -16,15 +16,26 @@ const state = {
   showHidden: false,
   savedAt: 0,
   openExceptions: new Set(), // "agentId:projectId" rows the admin opened but has not changed yet
+  board: null, // { at, byId } — each project's status as last read from git and the session logs
+  boardBusy: false,
+  boardError: "",
+  boardFilter: "all", // "all" or "open": only projects with work not yet committed or pushed
+  boardOpen: new Set(), // "projectId:part" pieces of a card the admin unfolded
+  busyActions: new Set(), // git commands the admin answered and the server is still running
 };
 
-/** The four things an agent can be allowed to do in a project. */
+/** What an agent can be allowed to do in a project. The ones marked git are commands the app runs when the agent asks. */
 const PERMS = [
   { id: "read", name: "Đọc file", short: "ĐỌC", desc: "Mở và đọc nội dung file trong project." },
   { id: "search", name: "Tìm trong code", short: "TÌM", desc: "Tìm file theo tên và tìm chữ trong code." },
   { id: "progress", name: "Xem tiến độ", short: "TIẾN ĐỘ", desc: "Mỗi lượt nhận trạng thái git và nhật ký Claude Code của project." },
   { id: "edit", name: "Sửa và tạo file", short: "SỬA", desc: "Chỉ khi bạn hỏi thẳng agent này. Không chạy được lệnh." },
+  { id: "commit", name: "Commit", short: "COMMIT", desc: "git add rồi git commit những file agent nêu ra.", git: true },
+  { id: "push", name: "Push", short: "PUSH", desc: "git push nhánh hiện tại, không bao giờ force. Lần nào cũng chờ bạn bấm đồng ý.", git: true },
+  { id: "revert", name: "Revert commit", short: "REVERT", desc: "git revert: thêm một commit đảo ngược commit được chỉ ra.", git: true },
 ];
+
+const hasGit = (perms) => PERMS.some((perm) => perm.git && perms.includes(perm.id));
 
 // ------------------------------------------------------------------ helpers
 
@@ -85,6 +96,9 @@ function relTime(ts) {
   const days = Math.round(hours / 24);
   return days < 60 ? `${days} ngày trước` : `${Math.round(days / 30)} tháng trước`;
 }
+
+/** Markdown flattened to one run of words, for previews. Only the marks go: names_like_this and a > b stay as written. */
+const plain = (text) => text.replace(/^\s*(?:#{1,6}|>)\s+/gm, "").replace(/\*\*|`+/g, "").replace(/\s+/g, " ").trim();
 
 const clock = (ts) => new Date(ts).toLocaleTimeString("vi-VN", { hour: "2-digit", minute: "2-digit" });
 
@@ -291,6 +305,12 @@ function renderSidebar() {
   const scroll = h(
     "div",
     { class: "side-scroll" },
+    h(
+      "button",
+      { class: `row${state.view === "board" ? " active" : ""}`, onclick: () => openBoard() },
+      h("div", { class: "pico" }, "▤"),
+      h("div", { class: "row-text" }, h("div", { class: "row-name" }, "Bảng tiến độ"), h("div", { class: "row-sub" }, "Xem ngay, không gọi agent")),
+    ),
     overview &&
       h(
         "button",
@@ -351,6 +371,7 @@ function renderSidebar() {
               onchange: (event) => {
                 state.showHidden = event.target.checked;
                 renderSidebar();
+                if (state.view === "board") loadBoard();
               },
             }),
             `Hiện ${hiddenCount} project đang ẩn`,
@@ -465,6 +486,7 @@ function memberStrip(room) {
   const chips = members.map((agent, index) => {
     const lead = room.kind === "project" && index === 0;
     const canEdit = agent.kind === "role" && projects.some((project) => permsIn(agent, project).includes("edit"));
+    const canGit = agent.kind === "role" && projects.some((project) => hasGit(permsIn(agent, project)));
     const open = (event) =>
       popover(event.currentTarget, (close) => [
         room.kind === "project" &&
@@ -481,6 +503,7 @@ function memberStrip(room) {
       lead && members.length > 1 && h("span", { class: "m-tag" }, "trả lời chính"),
       h("span", { class: "m-meta" }, modelShort(effectiveModel(agent))),
       canEdit && h("span", { class: "m-edit", title: "Được sửa file ở đây khi bạn hỏi thẳng agent này" }, "sửa file"),
+      canGit && h("span", { class: "m-edit", title: "Được nhờ app chạy lệnh git ở đây khi bạn hỏi thẳng agent này" }, "git"),
     );
   });
 
@@ -524,8 +547,40 @@ function messageEl(message, live) {
   if (message.text) body.push(h("div", { class: `bubble${live ? " caret" : ""}`, html: markdown(message.text) }));
   if (live && (message.activity || !message.text)) body.push(h("div", { class: "activity" }, h("span", { class: "pulse" }), message.activity || "Đang viết"));
   if (message.editedFiles?.length) body.push(h("div", { class: "edited", title: "Xem lại bằng git diff trong project" }, "ĐÃ SỬA: ", message.editedFiles.join(", ")));
+  for (const action of message.actions ?? []) body.push(actionEl(message, action));
   if (message.error) body.push(h("div", { class: "error" }, message.error));
   return h("div", { class: `msg${message.kind === "summary" ? " summary" : ""}`, "data-id": message.id }, avatar(agent), h("div", { class: "msg-body" }, body));
+}
+
+const ACTION_LABEL = { done: "ĐÃ CHẠY", failed: "LỖI", waiting: "CHỜ BẠN", declined: "ĐÃ BỎ", skipped: "KHÔNG CHẠY" };
+
+/** A git command an agent asked for: what ran, what failed, or a push waiting for a yes. */
+function actionEl(message, action) {
+  const busy = state.busyActions.has(action.id);
+  const decide = (approve) => async () => {
+    state.busyActions.add(action.id);
+    renderMessages();
+    try {
+      await api("POST", `/api/rooms/${message.roomId}/actions`, { messageId: message.id, actionId: action.id, approve });
+    } catch (error) {
+      alert(error.message);
+    }
+    state.busyActions.delete(action.id);
+    renderMessages();
+  };
+  return h(
+    "div",
+    { class: `gitact ${action.status}`, "data-action": action.id },
+    h("div", { class: "ga-head" }, h("span", { class: "label" }, ACTION_LABEL[action.status] ?? action.status), h("span", { class: "ga-sum" }, action.summary)),
+    action.detail && h("pre", { class: "ga-detail" }, action.detail),
+    action.status === "waiting" &&
+      h(
+        "div",
+        { class: "ga-actions" },
+        h("button", { class: "btn small primary", disabled: busy, onclick: decide(true) }, busy ? "Đang push…" : "Push"),
+        h("button", { class: "btn small", disabled: busy, onclick: decide(false) }, "Bỏ"),
+      ),
+  );
 }
 
 function emptyHint(room) {
@@ -582,6 +637,7 @@ function renderChat() {
         h(
           "ul",
           null,
+          h("li", null, h("b", null, "Bảng tiến độ"), " cho xem ngay trạng thái mọi project, không tốn lượt agent nào."),
           h("li", null, h("b", null, "Tổng Quản"), " trả lời nhanh tình hình mọi project."),
           h("li", null, "Mỗi ", h("b", null, "project"), " là một phòng chat. Agent Tiến Độ có sẵn trong đó, bạn thêm agent khác vào khi cần."),
           h("li", null, "Trang ", h("b", null, "Agents"), " là nơi bật tắt quyền và chọn model cho từng agent."),
@@ -766,6 +822,7 @@ function agentList() {
           { class: "chips" },
           h("span", { class: "chip", title: agent.model ? "Model riêng của agent này" : "Theo model mặc định chung" }, modelShort(effectiveModel(agent))),
           agent.perms.includes("edit") && h("span", { class: "chip on" }, "sửa file"),
+          hasGit(agent.perms) && h("span", { class: "chip on" }, "git"),
         ),
       ),
     ),
@@ -778,21 +835,22 @@ function permTiles(agent) {
     renderAgents();
     save(() => api("PATCH", `/api/agents/${agent.id}`, { perms }));
   };
-  return h(
-    "div",
-    { class: "tiles" },
-    PERMS.map((perm) => {
-      const on = agent.perms.includes(perm.id);
-      return h(
-        "button",
-        { class: "tile", "aria-pressed": String(on), "data-perm": perm.id, onclick: () => set(flipped(agent.perms, perm.id)) },
-        h("span", { class: "tt" }, perm.name),
-        h("span", { class: "ind", "aria-hidden": "true" }),
-        h("span", { class: "td" }, perm.desc),
-        h("span", { class: "lbl" }, on ? "BẬT" : "TẮT"),
-      );
-    }),
-  );
+  const tile = (perm) => {
+    const on = agent.perms.includes(perm.id);
+    return h(
+      "button",
+      { class: "tile", "aria-pressed": String(on), "data-perm": perm.id, onclick: () => set(flipped(agent.perms, perm.id)) },
+      h("span", { class: "tt" }, perm.name),
+      h("span", { class: "ind", "aria-hidden": "true" }),
+      h("span", { class: "td" }, perm.desc),
+      h("span", { class: "lbl" }, on ? "BẬT" : "TẮT"),
+    );
+  };
+  return [
+    h("div", { class: "tiles" }, PERMS.filter((perm) => !perm.git).map(tile)),
+    h("div", { class: "tiles-label" }, h("span", { class: "label" }, "Lệnh git"), h("span", { class: "note" }, "Agent không tự chạy lệnh. Nó ghi yêu cầu ở cuối tin nhắn, app chạy đúng lệnh đó và hiện kết quả ngay dưới tin. Chỉ khi bạn hỏi thẳng agent này.")),
+    h("div", { class: "tiles three" }, PERMS.filter((perm) => perm.git).map(tile)),
+  ];
 }
 
 function exceptionRows(agent) {
@@ -982,6 +1040,205 @@ function renderAgents() {
   detail.scrollTop = detailScroll;
 }
 
+// -------------------------------------------------------------------- board
+
+/** Reads every project's status again. Only git and the session logs are read: no agent runs. */
+async function loadBoard() {
+  if (state.boardBusy) return;
+  state.boardBusy = true;
+  if (state.view === "board") renderBoard();
+  try {
+    const data = await api("GET", `/api/board${state.showHidden ? "?hidden" : ""}`);
+    state.board = { at: data.at, byId: new Map(data.projects.map((status) => [status.id, status])) };
+    state.boardError = "";
+  } catch (error) {
+    state.boardError = error.message;
+  }
+  state.boardBusy = false;
+  if (state.view === "board") renderBoard();
+}
+
+function openBoard() {
+  closePopover();
+  state.view = "board";
+  // Coming back to the app with no address lands on whatever was open last.
+  localStorage.removeItem("roomId");
+  history.replaceState(null, "", "#board");
+  renderSidebar();
+  renderBoard();
+  loadBoard();
+}
+
+/** Work that is on this machine only: files not committed, or commits not pushed. */
+const hasOpenWork = (status) => Boolean(status?.git && (status.git.changeCount || status.git.ahead));
+
+/** A piece of a card that unfolds, and stays that way while the board refreshes itself. */
+function unfold(key, summary, body) {
+  return h(
+    "details",
+    {
+      open: state.boardOpen.has(key),
+      ontoggle: (event) => (event.target.open ? state.boardOpen.add(key) : state.boardOpen.delete(key)),
+    },
+    h("summary", null, summary),
+    body,
+  );
+}
+
+function boardCard(project) {
+  const status = state.board?.byId.get(project.id);
+  const git = status?.git;
+  const session = status?.session;
+  const activeAt = session?.at ?? status?.lastActivity ?? project.lastActivity;
+  const live = Date.now() - activeAt < 120_000;
+  const stat = (label, value, extra) =>
+    h("div", { class: `stat${extra?.warn ? " warn" : ""}${extra?.dim ? " dim" : ""}`, title: extra?.title }, h("span", { class: "label" }, label), h("b", null, value), extra?.sub && h("small", null, extra.sub));
+
+  let stats;
+  if (!status) {
+    stats = h("div", { class: "stats" }, ["Nhánh", "Chưa commit", "Chưa push", "Commit cuối"].map((label) => stat(label, "…", { dim: true })));
+  } else if (!git) {
+    stats = h("div", { class: "bnote" }, status.missing ? "Thư mục này không còn trên máy, chỉ còn nhật ký Claude Code." : "Thư mục này không phải git repo, nên không có trạng thái code.");
+  } else {
+    stats = h(
+      "div",
+      { class: "stats" },
+      stat("Nhánh", git.branch ?? "detached", { title: git.branch ?? "HEAD không nằm trên nhánh nào" }),
+      stat("Chưa commit", `${git.changeCount} file`, { warn: git.changeCount > 0, dim: !git.changeCount }),
+      git.ahead === undefined
+        ? stat("Chưa push", "—", { dim: true, title: "Nhánh này chưa theo nhánh nào trên remote, nên không đếm được" })
+        : stat("Chưa push", `${git.ahead} commit`, { warn: git.ahead > 0, dim: !git.ahead }),
+      stat("Commit cuối", git.lastCommitAt ? relTime(git.lastCommitAt) : "chưa có", { dim: !git.lastCommitAt, sub: git.lastCommit, title: git.lastCommit }),
+    );
+  }
+
+  const said = (who, entry, part) =>
+    entry &&
+    h(
+      "div",
+      { class: "said" },
+      h("span", { class: "label" }, entry.at ? `${who} · ${relTime(entry.at)}` : who),
+      // Folded: the first couple of lines as plain words. Unfolded: the message as it was written.
+      unfold(`${project.id}:${part}`, [h("span", { class: "when-closed" }, plain(entry.text).slice(0, 260)), h("span", { class: "when-open" }, "Thu gọn")], h("div", { class: "bubble full", html: markdown(entry.text) })),
+    );
+
+  // Folded, a project is one line: enough to tell whether it needs a look. The rest shows when it is opened.
+  const key = `${project.id}:card`;
+  const open = state.boardOpen.has(key);
+  let flags;
+  if (!status) flags = h("span", { class: "chip" }, "…");
+  else if (!git) flags = h("span", { class: "chip" }, status.missing ? "thư mục không còn" : "không phải git");
+  else {
+    flags = [
+      git.changeCount > 0 && h("span", { class: "chip on" }, `${git.changeCount} chưa commit`),
+      git.ahead > 0 && h("span", { class: "chip on" }, `${git.ahead} chưa push`),
+      !git.changeCount && !git.ahead && h("span", { class: "chip" }, "sạch"),
+    ];
+  }
+  const head = h(
+    "button",
+    {
+      class: "brow",
+      "aria-expanded": String(open),
+      onclick: () => {
+        open ? state.boardOpen.delete(key) : state.boardOpen.add(key);
+        renderBoard();
+      },
+    },
+    pico(project.name),
+    h("div", { class: "row-text" }, h("div", { class: "bname" }, project.name), session?.title ? h("div", { class: "row-sub" }, session.title) : h("div", { class: "bpath", title: project.projectPath }, h("bdi", null, project.projectPath))),
+    h("span", { class: "bbranch", title: git?.branch }, git?.branch ?? ""),
+    h("span", { class: "bflags" }, flags),
+    live
+      ? h("span", { class: "blive", title: "Nhật ký Claude Code của project này vừa được ghi trong 2 phút qua" }, h("span", { class: "pulse" }), "Đang hoạt động")
+      : h("span", { class: "bwhen" }, relTime(activeAt)),
+    h("span", { class: "bchev", "aria-hidden": "true" }, "›"),
+  );
+  if (!open) return h("article", { class: `bcard${project.hidden ? " dim" : ""}`, "data-project": project.id }, head);
+
+  return h(
+    "article",
+    { class: `bcard open${project.hidden ? " dim" : ""}`, "data-project": project.id },
+    head,
+    h(
+      "div",
+      { class: "bbody" },
+      h("div", { class: "bbody-top" }, h("div", { class: "bpath", title: project.projectPath }, h("bdi", null, project.projectPath)), h("button", { class: "btn small", onclick: () => openProject(project.id) }, "Mở phòng")),
+      stats,
+      git?.changeCount > 0 &&
+        unfold(
+          `${project.id}:files`,
+          `Xem ${git.changeCount} file chưa commit`,
+          h("pre", { class: "bfiles" }, git.changes.join("\n"), git.changeCount > git.changes.length && `\n… và ${git.changeCount - git.changes.length} file nữa`),
+        ),
+      status &&
+        h(
+          "div",
+          { class: "bsession" },
+          h("div", { class: "label" }, "Phiên Claude Code gần nhất"),
+          session?.title && h("div", { class: "btitle" }, session.title),
+          said("Bạn hỏi", session?.lastAsk, "ask"),
+          said("Claude báo", session?.lastReply, "reply"),
+          !session?.lastAsk && !session?.lastReply && h("div", { class: "bnote" }, "Không đọc được tin nhắn nào trong phiên gần nhất."),
+        ),
+    ),
+  );
+}
+
+function renderBoard() {
+  closePopover();
+  const scrollTop = main.querySelector(".board")?.scrollTop ?? 0;
+  const projects = state.projects.filter((project) => state.showHidden || !project.hidden);
+  const open = projects.filter((project) => hasOpenWork(state.board?.byId.get(project.id)));
+  const shown = state.boardFilter === "open" ? open : projects;
+  const filter = (value, label) =>
+    h(
+      "button",
+      {
+        "aria-pressed": String(state.boardFilter === value),
+        onclick: () => {
+          state.boardFilter = value;
+          renderBoard();
+        },
+      },
+      label,
+    );
+
+  let note = "Đọc thẳng từ git và nhật ký Claude Code, không gọi agent nào";
+  if (state.board) note += ` · cập nhật lúc ${clock(state.board.at)}`;
+
+  const board = h(
+    "div",
+    { class: "board" },
+    h(
+      "div",
+      { class: "board-top" },
+      h("div", { class: "board-title" }, h("h2", null, "Bảng tiến độ"), h("div", { class: "sub" }, note)),
+      shown.some((project) => state.boardOpen.has(`${project.id}:card`)) &&
+        h(
+          "button",
+          {
+            class: "link",
+            onclick: () => {
+              state.boardOpen.clear();
+              renderBoard();
+            },
+          },
+          "Thu gọn hết",
+        ),
+      h("div", { class: "seg mini", role: "group", "aria-label": "Lọc project" }, filter("all", `Tất cả ${projects.length}`), filter("open", `Còn dang dở ${state.board ? open.length : "…"}`)),
+      h("button", { class: "btn small", disabled: state.boardBusy, onclick: () => loadBoard() }, state.boardBusy ? "Đang đọc…" : "Làm mới"),
+    ),
+    state.boardError && h("div", { class: "error" }, `Không đọc được trạng thái: ${state.boardError}`),
+    shown.length
+      ? h("div", { class: "card blist" }, shown.map(boardCard))
+      : h("div", { class: "board-empty" }, projects.length ? "Không project nào còn file chưa commit hay commit chưa push." : "Chưa thấy project nào dùng Claude Code trên máy này."),
+  );
+  delete main.dataset.roomId;
+  main.replaceChildren(board);
+  board.scrollTop = scrollTop;
+}
+
 // ------------------------------------------------------------------- modals
 
 function openModal(title, build) {
@@ -1147,6 +1404,7 @@ async function loadState(rescan = false) {
   if (state.roomId && !roomById(state.roomId)) state.roomId = null;
   renderSidebar();
   if (state.view === "agents") return renderAgents();
+  if (state.view === "board") return renderBoard();
   const room = currentRoom();
   // The composer's @ list is built from the members, so a changed roster needs a full redraw.
   const sameRoster = main.dataset.roster === (room?.memberIds.join() ?? "");
@@ -1170,7 +1428,7 @@ function onEvent(event) {
     const roomId = state.roomId;
     state.messages.clear();
     loadState()
-      .then(() => state.view === "room" && roomId && roomById(roomId) && openRoom(roomId))
+      .then(() => (state.view === "board" ? loadBoard() : state.view === "room" && roomId && roomById(roomId) && openRoom(roomId)))
       .catch(console.error);
   } else if (event.type === "state") {
     reloadSoon();
@@ -1182,6 +1440,12 @@ function onEvent(event) {
       const box = main.querySelector(".messages");
       if (box) box.scrollTop = box.scrollHeight;
     }
+  } else if (event.type === "message_update") {
+    // A push the admin answered: the message now carries what happened.
+    const list = state.messages.get(event.roomId);
+    const index = list?.findIndex((message) => message.id === event.message.id) ?? -1;
+    if (index >= 0) list[index] = event.message;
+    if (state.view === "room" && event.roomId === state.roomId) renderMessages();
   } else if (event.type === "turn") {
     state.live.set(event.live.roomId, event.live);
     if (state.view === "room" && event.live.roomId === state.roomId) renderMessages();
@@ -1205,6 +1469,9 @@ const start = location.hash.slice(1);
 if (start === "agents" || start.startsWith("agents/")) {
   state.view = "agents";
   state.agentId = start.split("/")[1] ?? null;
+} else if (start === "board" || (!start && !localStorage.getItem("roomId"))) {
+  // With nothing to come back to, the board is the place to start.
+  state.view = "board";
 } else {
   state.roomId = start || localStorage.getItem("roomId");
 }
@@ -1212,5 +1479,11 @@ applyTheme();
 if (state.view === "room") renderChat();
 const source = new EventSource("/api/events");
 source.onmessage = (message) => onEvent(JSON.parse(message.data));
-// Relative times in the sidebar go stale otherwise.
-setInterval(renderSidebar, 60_000);
+// Relative times in the sidebar go stale otherwise. An open board is read again too: that costs no agent turn.
+setInterval(() => {
+  renderSidebar();
+  if (state.view === "board" && !document.hidden) loadBoard();
+}, 60_000);
+document.addEventListener("visibilitychange", () => {
+  if (state.view === "board" && !document.hidden && Date.now() - (state.board?.at ?? 0) > 30_000) loadBoard();
+});

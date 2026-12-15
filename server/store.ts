@@ -119,6 +119,14 @@ export function appendMessage(message: Message): void {
   fs.appendFileSync(messagesFile(message.roomId), `${JSON.stringify(message)}\n`);
 }
 
+/** Writes a room's messages out again, after one of them was changed in place. */
+export function saveMessages(roomId: string): void {
+  const file = messagesFile(roomId);
+  const tmp = `${file}.${process.pid}.tmp`;
+  fs.writeFileSync(tmp, listMessages(roomId).map((message) => `${JSON.stringify(message)}\n`).join(""));
+  fs.renameSync(tmp, file);
+}
+
 /** Moves a room's messages to another room id, passing each one through `change`. */
 export function moveMessages(fromId: string, toId: string, change: (message: Message) => Message): void {
   const incoming = listMessages(fromId).map((message) => change({ ...message, roomId: toId }));
